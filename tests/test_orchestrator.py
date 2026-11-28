@@ -6,6 +6,8 @@ Auctioneer 只负责给结论（reason + relax_hints），真正决定「等 / �
 
 from __future__ import annotations
 
+import contractnet.core.orchestrator as orchestrator_module
+
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import MAX_BUSY_WAITS, Orchestrator
 from contractnet.core.types import (
@@ -49,8 +51,8 @@ def test_all_busy_goes_back_to_pending_and_is_counted():
     assert relaxed == set(), '等空闲不该消耗「放宽一次」的额度'
 
 
-def test_all_busy_never_becomes_impossible():
-    '''等多久都不该判死：忙是等得到的，判死等于把健康任务扔了。'''
+def test_all_busy_stalls_after_max_waits():
+    '''等空闲有上限：超限不伪造终态，但主循环必须退出，不能永远等。'''
     orch = make_orch()
     dag, task = make_dag()
     relaxed: set[str] = set()
@@ -61,7 +63,30 @@ def test_all_busy_never_becomes_impossible():
         orch._handle_no_bid(task, dag, award, relaxed)
 
     assert task.status is TaskStatus.PENDING
-    assert orch._busy_waits[task.task_id] == MAX_BUSY_WAITS + 3, '超限只记 error，不伪造终态'
+    assert orch._busy_waits[task.task_id] == MAX_BUSY_WAITS + 3
+    assert orch._stalled is True
+
+
+def test_run_returns_when_all_busy_exceeds_max_waits(monkeypatch):
+    '''全忙超过上限时 run() 必须返回 success=False，而不是挂住。'''
+    class _Planner:
+        def plan(self, goal):
+            dag = TaskDAG(goal=goal)
+            dag.add(Task(description='x'))
+            return dag
+
+    class _AllBusyAuctioneer:
+        def auction(self, contract, agents):
+            return AuctionResult(contract_id=contract.contract_id, reason=NoBidReason.ALL_BUSY)
+
+    monkeypatch.setattr(orchestrator_module, 'MAX_BUSY_WAITS', 1)
+    monkeypatch.setattr(orchestrator_module, 'RETRY_BACKOFF_SECONDS', 0)
+    orch = Orchestrator(planner=_Planner(), auctioneer=_AllBusyAuctioneer(), quality_gate=None)
+
+    result = orch.run('g')
+
+    assert result.success is False
+    assert orch._stalled is True
 
 
 # ──────────────────────────────────────────────

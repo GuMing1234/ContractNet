@@ -57,6 +57,7 @@ class Orchestrator:
         self._agents: list = []
         self._dispatched = False          # 本轮是否真的派发过任务（决定要不要退避）
         self._busy_waits: dict[str, int] = {}   # task_id → 等空闲的轮数
+        self._stalled = False             # 等空闲超限后置 True，主循环退出并返回部分结果
 
     def register(self, agent) -> None:
         self._agents.append(agent)
@@ -87,6 +88,8 @@ class Orchestrator:
 
         produced: list[Artifact] = []
         relaxed: set[str] = set()      # 无人竞标只放宽重发一次（§3.3）；不写 Task 字段
+        self._stalled = False
+        self._busy_waits.clear()
 
         while not dag.all_terminal():
             ready = dag.ready_tasks()
@@ -99,6 +102,15 @@ class Orchestrator:
                 artifact = self._run_one(task, dag, relaxed)
                 if artifact is not None:
                     produced.append(artifact)
+                if self._stalled:
+                    break
+
+            if self._stalled:
+                logger.error(
+                    '调度停滞：任务等待空闲超过 %d 轮，主循环退出（未伪造终态）',
+                    MAX_BUSY_WAITS,
+                )
+                break
 
             if not self._dispatched:
                 # 本轮全在等（全忙 / 全被挡）：必须退避，否则这些 PENDING 任务会在
@@ -130,6 +142,7 @@ class Orchestrator:
             return None
 
         relaxed.discard(task.task_id)          # 中标后清掉放宽标记，后续重试重新计算
+        self._busy_waits.pop(task.task_id, None)   # 中标后清掉等空闲计数，避免后续重试提前超限
         agent = next(a for a in self._agents if a.agent_id == award.winner.agent_id)
         dag.update_status(task.task_id, TaskStatus.RUNNING)
         self._dispatched = True
@@ -187,6 +200,7 @@ class Orchestrator:
 
         ⚠️ ALL_BUSY 是「等得到」的：既不消耗放宽额度，也不判 IMPOSSIBLE，
            否则几个能接的 Agent 同时忙，就会把一个健康任务永久判死。
+           超过 MAX_BUSY_WAITS 时置 `_stalled`，主循环返回部分结果，不伪造终态。
         ⚠️ 第三路才判 IMPOSSIBLE；TOOLS_MISSING 走的正是这一路 ——
            削 required_tools 是降低能力门槛，需人工确认，不在这里自动做。
         '''
@@ -199,6 +213,7 @@ class Orchestrator:
                     '任务 %s 已等空闲 %d 轮仍无人可接：调度层可能卡住，检查 is_busy 是否有人释放',
                     task.task_id, waits,
                 )
+                self._stalled = True
             else:
                 logger.warning(
                     '任务 %s 无人应标：能接的都忙着（第 %d 轮），等下一轮', task.task_id, waits

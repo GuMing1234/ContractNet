@@ -287,12 +287,17 @@ TERMINAL_STATUSES = frozenset({DONE, FAILED, REPLANNED, IMPOSSIBLE})
 | 当前 | 允许转到 | 触发者 |
 |---|---|---|
 | PENDING | BIDDING | Orchestrator |
-| BIDDING | RUNNING, PENDING（首次无人竞标，放宽后重发）, IMPOSSIBLE（放宽后仍无人） | Orchestrator |
+| BIDDING | RUNNING；PENDING（ALL_BUSY 等空闲 / 首次有 scale 建议放宽后重发）；IMPOSSIBLE（NO_MATCH / TOOLS_MISSING / 放宽后仍无人） | Orchestrator |
 | RUNNING | REVIEWING, FAILED | Orchestrator |
 | REVIEWING | DONE, PENDING（重试）, REPLANNED（重规划完成，已被子任务替代）, FAILED（重规划失败 / 不可恢复） | Orchestrator |
 | DONE / FAILED / REPLANNED / IMPOSSIBLE | **（终态，不可转出）** | — |
 
 **违反此表的转移视为 bug**，测试中应有断言。
+
+> **无人应标的分支（§3.13）**：
+> - `ALL_BUSY`：保持 PENDING 等空闲，不消耗放宽额度；超过 `MAX_BUSY_WAITS` 时主循环 stalled 退出，Task 仍为 PENDING（不伪造终态）。
+> - `NO_MATCH` / `TOOLS_MISSING`：直接 IMPOSSIBLE，不浪费一轮放宽。
+> - `DECLINED`（有 scale 建议）：首次放宽后 PENDING；再无人 → IMPOSSIBLE。
 
 ### 状态转移图
 
@@ -303,8 +308,8 @@ stateDiagram-v2
     PENDING --> BIDDING : 开始竞标
 
     BIDDING --> RUNNING : 中标
-    BIDDING --> PENDING : 首次无人竞标，放宽后重发
-    BIDDING --> IMPOSSIBLE : 放宽后仍无人
+    BIDDING --> PENDING : ALL_BUSY 等空闲 / 首次放宽后重发
+    BIDDING --> IMPOSSIBLE : NO_MATCH / TOOLS_MISSING / 放宽后仍无人
 
     RUNNING --> REVIEWING : 产出成果物
     RUNNING --> FAILED : 执行异常
@@ -574,7 +579,7 @@ class CapabilityProfile(BaseModel):
 
 | 成员 | 值 | 含义 | Orchestrator 的动作 |
 |---|---|---|---|
-| `ALL_BUSY` | `all_busy` | 有能力接，但全部忙 | 等待重试；不放宽、不判 IMPOSSIBLE |
+| `ALL_BUSY` | `all_busy` | 有能力接，但全部忙 | 等待重试；不放宽、不判 IMPOSSIBLE；超过 `MAX_BUSY_WAITS` → 主循环 stalled 退出 |
 | `NO_MATCH` | `no_match` | 没有 Agent 的 task_types 覆盖 | 直接 IMPOSSIBLE（放宽救不了） |
 | `TOOLS_MISSING` | `tools_missing` | 类型匹配，required_tools 不足 | 直接 IMPOSSIBLE，缺口写进日志（不自动削 required_tools） |
 | `DECLINED` | `declined` | 能接且空闲，但 bid() 返回 None | 放宽资源后重发 |
@@ -620,7 +625,7 @@ T+0      CLI 接收目标
 T+50ms   Planner 分解（LLM 1 次调用，2~5s）
 T+3s     DAG 就绪 → 取 ready_tasks
 T+3s     对每个 ready task：造 Contract → 广播 → 收 Bid → 仲裁
-         首次无人竞标 → 放宽约束后重发；仍无人 → IMPOSSIBLE
+         无人应标：ALL_BUSY 等空闲；NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE；DECLINED 首次放宽后重发，仍无人 → IMPOSSIBLE
 T+3s     授标 → 提交 Executor（线程池）
 T+3s~    Agent 执行（ReAct 循环，每步 1 次 LLM 调用）
 T+...    成果物 → QualityGate（L1 本地 / L2 LLM 裁判 2s / L3 比对）
@@ -732,6 +737,7 @@ def run(goal):
 
         # 派发：不阻塞。忙碌过滤在 Auctioneer 内部完成（ADR-10），调用方不要预先筛
         dispatched = False
+        stalled = False
         for task in ready:
             # relaxed 时只放大资源（deadline_steps / max_tokens），不动 quality_threshold
             contract = contracts.create(task, relaxed=task.id in relaxed)
@@ -739,10 +745,13 @@ def run(goal):
             award = auctioneer.auction(contract, agents)
             if award.winner is None:
                 if award.reason is ALL_BUSY:
-                    # 等得到：不放宽、不判 IMPOSSIBLE；只计数，超限记 error
+                    # 等得到：不放宽、不判 IMPOSSIBLE；只计数，超限让主循环 stalled 退出
                     busy_waits[task.id] = busy_waits.get(task.id, 0) + 1
                     if busy_waits[task.id] > MAX_BUSY_WAITS:
                         log.error('task=%s 等了 %d 轮仍没有空闲 Agent', task.id, MAX_BUSY_WAITS)
+                        stalled = True
+                        dag.update_status(task.id, PENDING)
+                        break
                     dag.update_status(task.id, PENDING)
                 elif award.relax_hints and task.id not in relaxed:
                     relaxed.add(task.id)
@@ -755,6 +764,10 @@ def run(goal):
             dag.update_status(task.id, RUNNING)
             dispatched = True
             inflight.append(executor.submit(agent_execute, contract, award.winner))
+
+        if stalled:
+            log.error('调度停滞：等待空闲超过 MAX_BUSY_WAITS，返回部分结果')
+            break
 
         # 收集：随便谁完成都处理（异步，不在主循环里调 LLM）
         for done in executor.drain_completed():
@@ -783,6 +796,7 @@ ready(task) ⟺ task.status == PENDING
 |---|---|
 | 全部任务进入终止态 | 正常结束，按 `done/total` 算完成率 |
 | 无就绪任务 + 图未完成 + 无冲突 | **stalled**：记 error 日志，返回部分结果（`success=False`） |
+| ALL_BUSY 等待超过 `MAX_BUSY_WAITS` | **stalled**：记 error，Task 保持 PENDING，返回 `success=False` |
 | 无就绪任务 + 有冲突 | 消解冲突后继续 |
 | 超过全局步数上限（默认 200 轮） | 强制结束，标记 `aborted` |
 
@@ -806,7 +820,7 @@ ready(task) ⟺ task.status == PENDING
 | **配置错误**   | 401 无权限、404 模型不存在                   | **立即失败**，不重试，报错退出      | 否          |
 | **产出不合格**  | Schema 不通过、语义不达标                    | 重试（带结构化反馈）             | **是**      |
 | **执行超时**   | Agent 超过 deadline_steps / wall time | 重试（放宽约束）或重规划           | **是**      |
-| **无人竞标** | 无 Agent 匹配 | 首次放宽约束后重发一轮；仍无人 → IMPOSSIBLE | 否 |
+| **无人竞标** | 全忙 / 没人会 / 缺工具 / 拒标 | ALL_BUSY 等空闲（超限 stalled）；NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE；DECLINED 首次放宽后重发 | 否 |
 | **依赖永不满足** | 上游 REPLANNED 但未改接                   | 视为 stalled             | —          |
 | **代码 bug** | `KeyError`、`AttributeError`         | **不吞**，向上抛，记 error     | 否          |
 
@@ -2104,14 +2118,14 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 | 模块 | 文件 | 状态 | 与本章规格的差距 |
 |---|---|---|---|
-| Planner | `core/planner.py` | 骨架 | `context` 无类型标注（待 `PlanContext`）；分解为写死模板（W3）；`replan` 未实现（W5） |
+| Planner | `core/planner.py` | 骨架 | 分解为写死模板（W3）；`replan` 未实现（W5） |
 | Auctioneer | `core/auctioneer.py` | 骨架 | `auction` 未用 `score` 加权；精确匹配之间仍按 agents 顺序，通配已由 `_is_exact_match` 优先（W3） |
 | Agent | `core/agent.py` | 骨架 | `bid` 返回固定值；`execute` 未走 ReAct（W3） |
-| Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标目前直接 `IMPOSSIBLE`，尚未实现「首次放宽重发」（§3.3/§4.2，W3/W4） |
+| Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
 | QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
 | ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
-| ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `str` 待改 `ToolResult` |
-| LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；`chat` 返回标注待 `LLMResponse` |
+| ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `ToolResult` 已补标注 |
+| LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补 |
 | StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
 | Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
 | AgentMemory | `memory/agent_memory.py` | 未创建 | W5–W7 |
