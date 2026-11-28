@@ -35,7 +35,9 @@ DEFAULT_TASK_STEPS = 15          # 与 Contract.deadline_steps 的默认值一�
 # 无人应标时的退避（§4.2）：本轮一个都没派发就睡一下。
 # 没有它，PENDING 任务会在下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
 RETRY_BACKOFF_SECONDS = 0.05
-MAX_BUSY_WAITS = 20              # 单个任务等空闲的轮数上限，超限只记 error，不伪造终态
+# 等空闲按墙钟，不按轮数：轮数会随 sleep 和派发波动，无法解释。
+# 上限至少覆盖一个任务超时窗口；W4 换成「任一任务完成」事件后删除轮询。
+MAX_BUSY_WAIT_SECONDS = float(DEFAULT_TASK_TIMEOUT_SECONDS)
 
 
 class Orchestrator:
@@ -56,7 +58,7 @@ class Orchestrator:
         self.max_concurrent = max_concurrent
         self._agents: list = []
         self._dispatched = False          # 本轮是否真的派发过任务（决定要不要退避）
-        self._busy_waits: dict[str, int] = {}   # task_id → 等空闲的轮数
+        self._busy_since: dict[str, float] = {}   # task_id → 首次等空闲的 monotonic 时间
         self._stalled = False             # 等空闲超限后置 True，主循环退出并返回部分结果
 
     def register(self, agent) -> None:
@@ -89,7 +91,7 @@ class Orchestrator:
         produced: list[Artifact] = []
         relaxed: set[str] = set()      # 无人竞标只放宽重发一次（§3.3）；不写 Task 字段
         self._stalled = False
-        self._busy_waits.clear()
+        self._busy_since.clear()
 
         while not dag.all_terminal():
             ready = dag.ready_tasks()
@@ -107,8 +109,8 @@ class Orchestrator:
 
             if self._stalled:
                 logger.error(
-                    '调度停滞：任务等待空闲超过 %d 轮，主循环退出（未伪造终态）',
-                    MAX_BUSY_WAITS,
+                    '调度停滞：任务等待空闲超过 %.0fs，主循环退出（未伪造终态）',
+                    MAX_BUSY_WAIT_SECONDS,
                 )
                 break
 
@@ -127,6 +129,8 @@ class Orchestrator:
                 'total_tasks': len(dag.tasks),
                 'done': sum(1 for t in dag.tasks.values() if t.status is TaskStatus.DONE),
                 'failed': sum(1 for t in dag.tasks.values() if t.status is TaskStatus.FAILED),
+                'pending': sum(1 for t in dag.tasks.values() if t.status is TaskStatus.PENDING),
+                'stalled': self._stalled,
             },
         )
 
@@ -142,7 +146,7 @@ class Orchestrator:
             return None
 
         relaxed.discard(task.task_id)          # 中标后清掉放宽标记，后续重试重新计算
-        self._busy_waits.pop(task.task_id, None)   # 中标后清掉等空闲计数，避免后续重试提前超限
+        self._busy_since.pop(task.task_id, None)   # 中标后清掉等空闲计时，避免后续重试提前超限
         agent = next(a for a in self._agents if a.agent_id == award.winner.agent_id)
         dag.update_status(task.task_id, TaskStatus.RUNNING)
         self._dispatched = True
@@ -200,34 +204,38 @@ class Orchestrator:
 
         ⚠️ ALL_BUSY 是「等得到」的：既不消耗放宽额度，也不判 IMPOSSIBLE，
            否则几个能接的 Agent 同时忙，就会把一个健康任务永久判死。
-           超过 MAX_BUSY_WAITS 时置 `_stalled`，主循环返回部分结果，不伪造终态。
-        ⚠️ 第三路才判 IMPOSSIBLE；TOOLS_MISSING 走的正是这一路 ——
-           削 required_tools 是降低能力门槛，需人工确认，不在这里自动做。
+           按墙钟等，超过 MAX_BUSY_WAIT_SECONDS 时置 `_stalled`，主循环返回部分结果，不伪造终态。
+        ⚠️ 只有全 scale 建议才会自动放宽；drop 类（削 required_tools）需人工确认，
+           drop-only 或混合建议都直接走第三路 IMPOSSIBLE，避免白跑一轮。
         '''
         if award.reason is NoBidReason.ALL_BUSY:
-            waits = self._busy_waits.get(task.task_id, 0) + 1
-            self._busy_waits[task.task_id] = waits
+            now = time.monotonic()
+            first = self._busy_since.setdefault(task.task_id, now)
+            waited = now - first
             dag.update_status(task.task_id, TaskStatus.PENDING)
-            if waits > MAX_BUSY_WAITS:
+            if waited >= MAX_BUSY_WAIT_SECONDS:
                 logger.error(
-                    '任务 %s 已等空闲 %d 轮仍无人可接：调度层可能卡住，检查 is_busy 是否有人释放',
-                    task.task_id, waits,
+                    '任务 %s 已等空闲 %.1fs 仍无人可接：调度层可能卡住，检查 is_busy 是否有人释放',
+                    task.task_id, waited,
                 )
                 self._stalled = True
             else:
                 logger.warning(
-                    '任务 %s 无人应标：能接的都忙着（第 %d 轮），等下一轮', task.task_id, waits
+                    '任务 %s 无人应标：能接的都忙着（已等 %.1fs），等下一轮', task.task_id, waited
                 )
             return
-        if award.relax_hints and task.task_id not in relaxed:
+
+        self._busy_since.pop(task.task_id, None)
+        scale_hints = [h for h in award.relax_hints if h.action == 'scale']
+        # drop 是降低能力门槛，需人工确认；只有全是 scale 建议时才自动放宽一次。
+        if scale_hints and len(scale_hints) == len(award.relax_hints) and task.task_id not in relaxed:
             relaxed.add(task.task_id)
             dag.update_status(task.task_id, TaskStatus.PENDING)
             logger.warning(
                 '任务 %s 无人应标（%s），按建议 %s 放宽后重发',
-                task.task_id, award.reason, [h.field for h in award.relax_hints],
+                task.task_id, award.reason, [h.field for h in scale_hints],
             )
             return
-        self._busy_waits.pop(task.task_id, None)
         dag.update_status(task.task_id, TaskStatus.IMPOSSIBLE)
         logger.warning(
             '任务 %s 判定 impossible，原因=%s，缺口=%s',

@@ -295,7 +295,7 @@ TERMINAL_STATUSES = frozenset({DONE, FAILED, REPLANNED, IMPOSSIBLE})
 **违反此表的转移视为 bug**，测试中应有断言。
 
 > **无人应标的分支（§3.13）**：
-> - `ALL_BUSY`：保持 PENDING 等空闲，不消耗放宽额度；超过 `MAX_BUSY_WAITS` 时主循环 stalled 退出，Task 仍为 PENDING（不伪造终态）。
+> - `ALL_BUSY`：保持 PENDING 等空闲，不消耗放宽额度；超过 `MAX_BUSY_WAIT_SECONDS`（默认 180s）时主循环 stalled 退出，Task 仍为 PENDING（不伪造终态）。
 > - `NO_MATCH` / `TOOLS_MISSING`：直接 IMPOSSIBLE，不浪费一轮放宽。
 > - `DECLINED`（有 scale 建议）：首次放宽后 PENDING；再无人 → IMPOSSIBLE。
 
@@ -579,7 +579,7 @@ class CapabilityProfile(BaseModel):
 
 | 成员 | 值 | 含义 | Orchestrator 的动作 |
 |---|---|---|---|
-| `ALL_BUSY` | `all_busy` | 有能力接，但全部忙 | 等待重试；不放宽、不判 IMPOSSIBLE；超过 `MAX_BUSY_WAITS` → 主循环 stalled 退出 |
+| `ALL_BUSY` | `all_busy` | 有能力接，但全部忙 | 等待重试；不放宽、不判 IMPOSSIBLE；超过 `MAX_BUSY_WAIT_SECONDS` → 主循环 stalled 退出 |
 | `NO_MATCH` | `no_match` | 没有 Agent 的 task_types 覆盖 | 直接 IMPOSSIBLE（放宽救不了） |
 | `TOOLS_MISSING` | `tools_missing` | 类型匹配，required_tools 不足 | 直接 IMPOSSIBLE，缺口写进日志（不自动削 required_tools） |
 | `DECLINED` | `declined` | 能接且空闲，但 bid() 返回 None | 放宽资源后重发 |
@@ -722,7 +722,7 @@ sequenceDiagram
 def run(goal):
     dag = planner.plan(goal)                  # 1 次 LLM
     relaxed: set[str] = set()                 # 无人竞标只放宽重发一次；不写 Task 字段
-    busy_waits: dict[str, int] = {}           # 每个任务等空闲等了几轮（防无限等）
+    busy_since: dict[str, float] = {}          # task_id → 首次等空闲的 monotonic 时间
 
     while not dag.all_terminal():             # ← 用 all_terminal，不是 all_done
         ready = dag.ready_tasks()
@@ -745,10 +745,12 @@ def run(goal):
             award = auctioneer.auction(contract, agents)
             if award.winner is None:
                 if award.reason is ALL_BUSY:
-                    # 等得到：不放宽、不判 IMPOSSIBLE；只计数，超限让主循环 stalled 退出
-                    busy_waits[task.id] = busy_waits.get(task.id, 0) + 1
-                    if busy_waits[task.id] > MAX_BUSY_WAITS:
-                        log.error('task=%s 等了 %d 轮仍没有空闲 Agent', task.id, MAX_BUSY_WAITS)
+                    # 等得到：不放宽、不判 IMPOSSIBLE；按墙钟等，超限让主循环 stalled 退出
+                    now = monotonic()
+                    first = busy_since.setdefault(task.id, now)
+                    waited = now - first
+                    if waited >= MAX_BUSY_WAIT_SECONDS:
+                        log.error('task=%s 已等 %.1fs 仍没有空闲 Agent', task.id, waited)
                         stalled = True
                         dag.update_status(task.id, PENDING)
                         break
@@ -759,14 +761,14 @@ def run(goal):
                 else:
                     dag.update_status(task.id, IMPOSSIBLE)
                 continue
-            busy_waits.pop(task.id, None)
+            busy_since.pop(task.id, None)
             relaxed.discard(task.id)              # 中标后清掉放宽标记，后续重试重新计算
             dag.update_status(task.id, RUNNING)
             dispatched = True
             inflight.append(executor.submit(agent_execute, contract, award.winner))
 
         if stalled:
-            log.error('调度停滞：等待空闲超过 MAX_BUSY_WAITS，返回部分结果')
+            log.error('调度停滞：等待空闲超过 MAX_BUSY_WAIT_SECONDS，返回部分结果')
             break
 
         # 收集：随便谁完成都处理（异步，不在主循环里调 LLM）
@@ -796,11 +798,13 @@ ready(task) ⟺ task.status == PENDING
 |---|---|
 | 全部任务进入终止态 | 正常结束，按 `done/total` 算完成率 |
 | 无就绪任务 + 图未完成 + 无冲突 | **stalled**：记 error 日志，返回部分结果（`success=False`） |
-| ALL_BUSY 等待超过 `MAX_BUSY_WAITS` | **stalled**：记 error，Task 保持 PENDING，返回 `success=False` |
+| ALL_BUSY 等待超过 `MAX_BUSY_WAIT_SECONDS` | **stalled**：记 error，Task 保持 PENDING，返回 `success=False`；`metrics['stalled']=True` |
 | 无就绪任务 + 有冲突 | 消解冲突后继续 |
 | 超过全局步数上限（默认 200 轮） | 强制结束，标记 `aborted` |
 
 > **必须实现 stalled 出口**。没有它，程序会"看起来正常结束"但只完成了 1/4 —— 这是最难发现的一类 bug。
+>
+> `RunResult.metrics` 额外包含 `pending` 与 `stalled`：调用方不用翻日志就能区分「全忙停滞」和普通失败。
 
 ## 4.5 并发控制
 
@@ -810,6 +814,7 @@ ready(task) ⟺ task.status == PENDING
 | Agent 互斥              | 同一 Agent 不能并行执行两个 Task               |
 | **忙碌 Agent 在竞标阶段就过滤** | 不要在提交后才排队（见 ADR-10）                  |
 | 超时                    | 每 Task wall-clock 超时（默认 180s），超时视为失败 |
+| 等空闲上限                 | `MAX_BUSY_WAIT_SECONDS`，默认取 `DEFAULT_TASK_TIMEOUT_SECONDS`（180s）；按墙钟算，不按轮数；至少覆盖一个任务超时窗口，W4 换成任务完成事件后删除轮询 |
 | 取消                    | 支持全局 cancel，向所有在跑任务发取消信号             |
 
 ## 4.6 异常分类与处理矩阵（**必读**）
