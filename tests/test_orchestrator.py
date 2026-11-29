@@ -6,8 +6,10 @@ Auctioneer 只负责给结论（reason + relax_hints），真正决定「等 / �
 
 from __future__ import annotations
 
+import contractnet.core.orchestrator as orchestrator_module
+
 from contractnet.core.auctioneer import Auctioneer
-from contractnet.core.orchestrator import MAX_BUSY_WAITS, Orchestrator
+from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.types import (
     AuctionResult,
     NoBidReason,
@@ -45,23 +47,46 @@ def test_all_busy_goes_back_to_pending_and_is_counted():
     orch._handle_no_bid(task, dag, no_bid(NoBidReason.ALL_BUSY), relaxed)
 
     assert task.status is TaskStatus.PENDING
-    assert orch._busy_waits[task.task_id] == 1
+    assert task.task_id in orch._busy_since
     assert relaxed == set(), '等空闲不该消耗「放宽一次」的额度'
 
 
-def test_all_busy_never_becomes_impossible():
-    '''等多久都不该判死：忙是等得到的，判死等于把健康任务扔了。'''
+def test_all_busy_stalls_after_max_wait(monkeypatch):
+    '''等空闲有上限：超限不伪造终态，但主循环必须退出，不能永远等。'''
+    monkeypatch.setattr(orchestrator_module, 'MAX_BUSY_WAIT_SECONDS', 0.0)
     orch = make_orch()
     dag, task = make_dag()
     relaxed: set[str] = set()
-    award = no_bid(NoBidReason.ALL_BUSY)
 
-    for _ in range(MAX_BUSY_WAITS + 3):
-        task.status = TaskStatus.BIDDING
-        orch._handle_no_bid(task, dag, award, relaxed)
+    orch._handle_no_bid(task, dag, no_bid(NoBidReason.ALL_BUSY), relaxed)
 
     assert task.status is TaskStatus.PENDING
-    assert orch._busy_waits[task.task_id] == MAX_BUSY_WAITS + 3, '超限只记 error，不伪造终态'
+    assert task.task_id in orch._busy_since
+    assert orch._stalled is True
+
+
+def test_run_returns_when_all_busy_exceeds_max_wait(monkeypatch):
+    '''全忙超过上限时 run() 必须返回 success=False，而不是挂住。'''
+    class _Planner:
+        def plan(self, goal):
+            dag = TaskDAG(goal=goal)
+            dag.add(Task(description='x'))
+            return dag
+
+    class _AllBusyAuctioneer:
+        def auction(self, contract, agents):
+            return AuctionResult(contract_id=contract.contract_id, reason=NoBidReason.ALL_BUSY)
+
+    monkeypatch.setattr(orchestrator_module, 'MAX_BUSY_WAIT_SECONDS', 0.0)
+    monkeypatch.setattr(orchestrator_module, 'RETRY_BACKOFF_SECONDS', 0)
+    orch = Orchestrator(planner=_Planner(), auctioneer=_AllBusyAuctioneer(), quality_gate=None)
+
+    result = orch.run('g')
+
+    assert result.success is False
+    assert result.metrics['stalled'] is True
+    assert result.metrics['pending'] == 1
+    assert orch._stalled is True
 
 
 # ──────────────────────────────────────────────
@@ -103,6 +128,22 @@ def test_tools_missing_goes_straight_to_impossible():
     relaxed: set[str] = set()
 
     orch._handle_no_bid(task, dag, no_bid(NoBidReason.TOOLS_MISSING), relaxed)
+
+    assert task.status is TaskStatus.IMPOSSIBLE
+    assert relaxed == set()
+
+
+def test_drop_only_hint_does_not_consume_relax_slot():
+    '''drop 类建议需人工确认；不能消耗「放宽一次」额度再白跑一轮。'''
+    orch = make_orch()
+    dag, task = make_dag()
+    relaxed: set[str] = set()
+    award = no_bid(
+        NoBidReason.TOOLS_MISSING,
+        [RelaxHint(field='required_tools.code_run', action='drop', value=0.0)],
+    )
+
+    orch._handle_no_bid(task, dag, award, relaxed)
 
     assert task.status is TaskStatus.IMPOSSIBLE
     assert relaxed == set()
