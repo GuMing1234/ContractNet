@@ -144,7 +144,7 @@
 
 ```
 Types ← 所有模块（被依赖最多，所以改动代价最高）
-Tracer ← 所有业务模块（横切；Types 保持零依赖，是唯一例外）
+Tracer ← Orchestrator / Planner / Auctioneer / Agent / QualityGate（必打）；Conflict 可选；其余不发起 span
 StateStore ← Orchestrator / Gate / Conflict
 LLMGateway ← Planner / Gate / Agent
 ToolSandbox ← Agent
@@ -165,15 +165,15 @@ ToolSandbox ← Agent
 | Ag | ✓ | · | · | · | · | · | · | ✓ | · | ✓ | · | ✓ | ✓ | · | · |
 | Or | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | · | · | · | ✓ | ✓ | ✓ | ✓ | · |
 | QG | ✓ | · | · | · | · | · | · | · | · | ✓ | ✓ | ✓ | · | · | · |
-| Co | ✓ | · | · | · | · | ✓ | · | · | · | · | ✓ | ✓ | · | · | · |
-| TS | ✓ | · | · | · | · | · | · | · | ✓ | · | · | ✓ | · | · | · |
-| BT | · | · | · | · | · | · | · | · | · | · | · | ✓ | · | · | · |
-| LLM | ✓ | · | · | · | · | · | · | · | · | · | · | ✓ | · | · | · |
-| SS | ✓ | · | · | · | · | · | · | · | · | · | · | ✓ | · | · | · |
+| Co | ✓ | · | · | · | · | ✓ | · | · | · | · | ✓ | · | · | · | · |
+| TS | ✓ | · | · | · | · | · | · | · | ✓ | · | · | · | · | · | · |
+| BT | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| LLM | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| SS | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
 | Tr | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| AM | ✓ | · | · | · | · | · | · | · | · | · | · | ✓ | · | · | · |
-| EB | ✓ | · | · | · | · | · | · | · | · | · | · | ✓ | · | · | · |
-| EF | ✓ | · | · | · | ✓ | · | · | · | · | · | ✓ | ✓ | · | · | · |
+| AM | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| EB | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| EF | ✓ | · | · | · | ✓ | · | · | · | · | · | ✓ | · | · | · | · |
 
 > 图例：✓ = 已确认的直接依赖（双方报告或代码可见）；· = 无直接依赖。本轮无待确认项。
 >
@@ -181,8 +181,8 @@ ToolSandbox ← Agent
 > - `Conflict → StateStore`：`detect` 读取 events / artifacts 做冲突检测。
 > - `Conflict → QualityGate`：语义矛盾「并行对比取优」时，两份产出送 Gate 评分（§5.6）。
 > - `AgentMemory`：`ExecutionRecord` 用内部字典存，不依赖 StateStore；`record` 由 Orchestrator 调用，`performance` 由 Auctioneer 调用，`reference` 由 Agent 调用。
-> - `QualityGate` 行：Types / LLMGateway / StateStore / Tracer 均 ✓。构造器注入裁判模型（设计名 `judge`，代码名 `judge_client`）与 `store`；L2 调裁判、L3 遍历已有成果物，Tracer 按横切。
-> - `Tracer` 列：按 §2.3「Tracer ← 所有业务模块（横切）」与 R8 说明，除 Tracer 自身与 Types 外全部 ✓；Types 必须零依赖（见下方禁止方向），是唯一例外。这是**设计依赖**，当前代码尚未逐模块接入，W7 落地打点。
+> - `QualityGate` 行：Types / LLMGateway / StateStore / Tracer 均 ✓。构造器注入裁判模型（设计名 `judge`，代码名 `judge_client`）与 `store`；L2 调裁判、L3 遍历已有成果物，Tracer 必打（gate / schema / semantic / impact）。
+> - `Tracer` 列：必打 5 个模块（Orchestrator / Planner / Auctioneer / Agent / QualityGate）为 ✓；Conflict 可选，当前未加 §5.10 树节点，先记 ·；Types 零依赖；LLMGateway / ToolSandbox / StateStore / AgentMemory / EventBus / Eval 只提供字段，不发起 span。当前代码尚未逐模块接入，W7 落地打点。
 >
 > 口径说明：矩阵按 §2.2 的 15 个模块（含 Types / BuiltinTools / EvalFramework）列；W2.md 的「12 个模块」指需冻结接口的业务模块，不含这三个，二者不是同一口径。
 
@@ -1309,7 +1309,7 @@ class ToolSandbox:
 - `content` 失败时已带 `Error:` 前缀；`error` 只存结构化原因，避免消费方漏加前缀。
 - 不设 `tool_call_id`：`execute(tool_name, args)` 拿不到调用 ID，配对由 Agent 用当前 `call.id` 完成。
 
-**生产/消费**：由 `ToolSandbox.execute()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（把 `content` 回填为 tool 消息）；Tracer 只读 `duration_ms` / `truncated` 打 span。
+**生产/消费**：由 `ToolSandbox.execute()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（把 `content` 回填为 tool 消息）；`tool_call` span 由 Agent 发起，Tracer 只读 `duration_ms` / `truncated` 做属性，ToolSandbox 自己不发 span。
 
 #### SandboxLimits
 
@@ -1471,7 +1471,7 @@ class LLMGateway:
 - `finish_reason='length'`：输出被截断，消费方不得当作完整最终回答。
 - `ToolCall.args`：属于 §6 公约第 1 条允许的 `args` 协议边界例外。
 
-**生产/消费**：由 `LLMGateway.chat()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（`tool_calls` 驱动循环、`content` 收尾、`raw_message` 回填）；Tracer 消费 `model` / usage / `latency_ms` / `cached` 做归因。`complete()` 仍返回 `str`，不涉及 `LLMResponse`。
+**生产/消费**：由 `LLMGateway.chat()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（`tool_calls` 驱动循环、`content` 收尾、`raw_message` 回填）；`llm_call` span 由 Agent 发起，Tracer 只消费 `model` / usage / `latency_ms` / `cached` 做归因，LLMGateway 自己不发 span。`complete()` 仍返回 `str`，不涉及 `LLMResponse`。
 
 ### 必须实现的能力（团队项目的刚需）
 
@@ -1541,18 +1541,41 @@ CREATE TABLE events (
 ```
 goal（root）
 ├── plan
+├── replan
 ├── auction（每个 contract 一个）
 │   ├── bid（每个 agent 一个）
 │   └── award
 ├── execute（每个 task 一个）
-│   ├── llm_call（每次调用一个）
-│   ├── tool_call（每次工具一个）
+│   ├── llm_call（每次调用一个，由 Agent 发起）
+│   ├── tool_call（每次工具一个，由 Agent 发起）
 │   └── gate
 │       ├── schema
 │       ├── semantic
 │       └── impact
 └── merge
 ```
+
+**谁发起 span**：
+
+| 模块 | span | 说明 |
+|---|---|---|
+| Orchestrator | `goal` / `execute` / `merge` | 根 span、任务执行、合并 |
+| Planner | `plan` / `replan` | 首次分解与重规划 |
+| Auctioneer | `auction` / `bid` / `award` | 一个 contract 一轮 |
+| Agent | `llm_call` / `tool_call` | 由 Agent 发起；LLMGateway / ToolSandbox 只提供字段 |
+| QualityGate | `gate` / `schema` / `semantic` / `impact` | 三层校验及短路 |
+| ConflictResolver | `conflict.resolve`（可选） | 仅记录消解过程；要加先补上面的树节点 |
+
+**不发起 span**：
+
+| 模块 | 原因 |
+|---|---|
+| LLMGateway | 只提供 `usage` / `latency_ms`，由 Agent 的 `llm_call` span 消费 |
+| ToolSandbox | 只提供 `duration_ms` / `truncated`，由 Agent 的 `tool_call` span 消费 |
+| StateStore | 内存操作，耗时在微秒级 |
+| AgentMemory | 每个任务读写一次，画像由 Eval 聚合 |
+| EventBus | 同进程 pub/sub，不贡献可归因耗时 |
+| EvalFramework | 离线叶子，度量载体是 `EvalResult` |
 
 ### 必须采集的指标
 
