@@ -182,7 +182,7 @@ ToolSandbox ← Agent
 > - `Conflict → QualityGate`：语义矛盾「并行对比取优」时，两份产出送 Gate 评分（§5.6）。
 > - `AgentMemory`：`ExecutionRecord` 用内部字典存，不依赖 StateStore；`record` 由 Orchestrator 调用，`performance` 由 Auctioneer 调用，`reference` 由 Agent 调用。
 > - `QualityGate` 行：Types / LLMGateway / StateStore / Tracer 均 ✓。构造器注入裁判模型（设计名 `judge`，代码名 `judge_client`）与 `store`；L2 调裁判、L3 遍历已有成果物，Tracer 必打（gate / schema / semantic / impact）。
-> - `Tracer` 列：必打 5 个模块（Orchestrator / Planner / Auctioneer / Agent / QualityGate）为 ✓；Conflict 可选，当前未加 §5.10 树节点，先记 ·；Types 零依赖；LLMGateway / ToolSandbox / StateStore / AgentMemory / EventBus / Eval 只提供字段，不发起 span。当前代码尚未逐模块接入，W7 落地打点。
+> - `Tracer` 列：必打 5 个模块（Orchestrator / Planner / Auctioneer / Agent / QualityGate）为 ✓；Conflict 可选，当前未加 §5.10 树节点，先记 ·；Types 零依赖；LLMGateway / ToolSandbox / BuiltinTools / StateStore / AgentMemory / EventBus / Eval 只提供字段，不发起 span。当前代码尚未逐模块接入，W7 落地打点。
 >
 > 口径说明：矩阵按 §2.2 的 15 个模块（含 Types / BuiltinTools / EvalFramework）列；W2.md 的「12 个模块」指需冻结接口的业务模块，不含这三个，二者不是同一口径。
 
@@ -1572,6 +1572,7 @@ goal（root）
 |---|---|
 | LLMGateway | 只提供 `usage` / `latency_ms`，由 Agent 的 `llm_call` span 消费 |
 | ToolSandbox | 只提供 `duration_ms` / `truncated`，由 Agent 的 `tool_call` span 消费 |
+| BuiltinTools | 由 ToolSandbox 调用，不单独发起 span；随所属 `tool_call` 记录 |
 | StateStore | 内存操作，耗时在微秒级 |
 | AgentMemory | 每个任务读写一次，画像由 Eval 聚合 |
 | EventBus | 同进程 pub/sub，不贡献可归因耗时 |
