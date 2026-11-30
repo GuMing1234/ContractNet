@@ -108,6 +108,44 @@ def test_design_chapter6_matches_code():
     assert not missing, f'文档有、代码无：{missing}（未创建模块已跳过：{skipped}）'
 
 
+def test_frozen_signatures_keep_names_and_annotations():
+    '''W2 冻结的签名不能被悄悄改名或去掉返回标注。'''
+    from contractnet.core.planner import Planner
+    from contractnet.core.quality_gate import QualityGate
+    from contractnet.llm.gateway import LLMGateway
+    from contractnet.memory.store import StateStore
+    from contractnet.observability.tracer import Tracer
+    from contractnet.tools.sandbox import ToolSandbox
+
+    cases = [
+        (Planner, 'plan', ('self', 'goal', 'context')),
+        (ToolSandbox, 'execute', ('self', 'tool_name', 'args')),
+        (LLMGateway, 'chat', ('self', 'messages', 'tools', 'opts')),
+        (StateStore, 'save_artifact', ('self', 'artifact')),
+        (StateStore, 'get_artifact', ('self', 'artifact_id')),
+        (StateStore, 'all_artifacts', ('self',)),
+        (Tracer, 'span', ('self', 'name', 'attrs')),
+        (QualityGate, '__init__', ('self', 'judge', 'store')),
+        (QualityGate, 'review', ('self', 'artifact', 'contract')),
+    ]
+    for target, method, expected_params in cases:
+        sig = inspect.signature(getattr(target, method))
+        assert tuple(sig.parameters) == expected_params, (
+            f'{target.__name__}.{method} 参数名变了：{tuple(sig.parameters)}'
+        )
+        for name, param in sig.parameters.items():
+            if name == 'self' or param.kind in (
+                inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL
+            ):
+                continue
+            assert param.annotation is not inspect._empty, (
+                f'{target.__name__}.{method} 的参数 {name} 缺类型标注'
+            )
+        assert sig.return_annotation is not inspect._empty, (
+            f'{target.__name__}.{method} 缺返回标注'
+        )
+
+
 # ──────────────────────────────────────────────
 # 失败路径：设计文档 §6 公约第 4 条「任何接口的失败路径都要有测试」
 # ──────────────────────────────────────────────

@@ -181,7 +181,8 @@ ToolSandbox ← Agent
 > - `Conflict → StateStore`：`detect` 读取 events / artifacts 做冲突检测。
 > - `Conflict → QualityGate`：语义矛盾「并行对比取优」时，两份产出送 Gate 评分（§5.6）。
 > - `AgentMemory`：`ExecutionRecord` 用内部字典存，不依赖 StateStore；`record` 由 Orchestrator 调用，`performance` 由 Auctioneer 调用，`reference` 由 Agent 调用。
-> - `QualityGate` 行：Types / LLMGateway / StateStore / Tracer 均 ✓。构造器注入裁判模型（设计名 `judge`，代码名 `judge_client`）与 `store`；L2 调裁判、L3 遍历已有成果物，Tracer 必打（gate / schema / semantic / impact）。
+> - `QualityGate` 行：Types / LLMGateway / StateStore / Tracer 均 ✓。构造器注入 `judge` 与 `store`；L2 调裁判、L3 遍历已有成果物，Tracer 必打（gate / schema / semantic / impact）。
+> - `QualityGate` 与 `Conflict → QG` 目前是接口依赖意图：`QualityGate.review` 仍是放行骨架（W5 落三层），`ConflictResolver` 的 `detect/resolve` 仍是骨架（W6 接线）。
 > - `Tracer` 列：必打 5 个模块（Orchestrator / Planner / Auctioneer / Agent / QualityGate）为 ✓；Conflict 可选，当前未加 §5.10 树节点，先记 ·；Types 零依赖；LLMGateway / ToolSandbox / BuiltinTools / StateStore / AgentMemory / EventBus / Eval 只提供字段，不发起 span。当前代码尚未逐模块接入，W7 落地打点。
 >
 > 口径说明：矩阵按 §2.2 的 15 个模块（含 Types / BuiltinTools / EvalFramework）列；W2.md 的「12 个模块」指需冻结接口的业务模块，不含这三个，二者不是同一口径。
@@ -1186,7 +1187,7 @@ class Orchestrator:
 
 ```python
 class QualityGate:
-    def __init__(self, judge: LLMGateway | None = None, store=None): ...
+    def __init__(self, judge: LLMGateway | None = None, store: StateStore | None = None): ...
     def review(self, artifact: Artifact, contract: Contract) -> QualityResult: ...
 ```
 
@@ -1895,6 +1896,8 @@ duration_s: float = Field(default=0.0, ge=0)
 > §13.3 的「平均步数」对应 `avg_steps`（绝对值），与 §9.2 的 `step_efficiency`（比值）
 > 是两个不同指标，都要报。§13.3 本身仍只报 5 项，不改其措辞——那是验收标准。
 
+> **校验责任**：`EvalResult` 模型层只校验 `metrics` 非空；「8 键不多不少」和「零有效轮次」由 `eval/runner.py` 负责，不在 `model_validator` 里重复。`test_w2_types` 用单键做构造 smoke，不代表报告可以少键。
+
 **不变量**：
 
 - `metrics` 的值一律是 `MetricStat`；**不允许**把均值塞进 `median`，也不允许只报均值不报范围。
@@ -2027,6 +2030,8 @@ class EventBus(Protocol):
 ```
 
 > `subscribe(topic)` 是协议要求的最小形态，返回迭代器，调用方必须消费；内存实现额外提供 `on(topic, callback)` 做同步回调，回调异常只记日志，不改变协议调用方式。
+
+> **生命周期**：内存实现不提供 `unsubscribe` / `close`，订阅者生命周期 = 进程；`drain()` 之前事件会保留。W4 接 Orchestrator 前若需要动态退订，必须先改协议（走 RFC），不要只在实现里加私有方法。
 
 **topic 约定**：topic 取 `event.event_type.value`（如 `task_created`）；`'*'` 表示订阅全部。事件没有独立的 topic 字段（§3 已冻结），因此不按 `task_id` / `trace_id` 分频道。
 
