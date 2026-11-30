@@ -314,3 +314,56 @@ class CapabilityProfile(BaseModel):
     task_types: list[str] = Field(default_factory=list)   # 能接的任务类型，'*' 表示通配
     tools: list[str] = Field(default_factory=list)        # 允许使用的工具名
     base_confidence: float = 0.5                          # 冷启动置信度（ADR-07 用历史成功率兜底）
+
+
+# ──────────────────────────────────────────────
+# R5：工具沙箱（04-design.md §5.7）
+# ──────────────────────────────────────────────
+class ToolResult(BaseModel):
+    '''一次工具调用的结果；工具错误不抛异常，用 success=False 表达。'''
+
+    tool_name: str
+    success: bool
+    content: str
+    error: str | None = None
+    truncated: bool = False
+    exit_code: int | None = None
+    duration_ms: int = 0
+
+
+class SandboxLimits(BaseModel):
+    '''ToolSandbox 的资源上限。'''
+
+    max_file_read_bytes: int = Field(default=102_400, gt=0)
+    max_file_write_bytes: int = Field(default=1_048_576, gt=0)
+    max_output_chars: int = Field(default=10_000, gt=0)
+    code_run_timeout_s: float = Field(default=30.0, gt=0)
+    test_run_timeout_s: float = Field(default=120.0, gt=0)
+    list_max_depth: int = Field(default=3, ge=0)
+
+
+# ──────────────────────────────────────────────
+# R5：LLM 网关（04-design.md §5.8）
+# ──────────────────────────────────────────────
+class ToolCall(BaseModel):
+    '''模型发起的一次工具调用。'''
+
+    id: str
+    name: str
+    args: dict = Field(default_factory=dict)
+    args_error: str | None = None
+
+
+class LLMResponse(BaseModel):
+    '''LLMGateway.chat() 的统一返回。'''
+
+    content: str
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    finish_reason: str = ''
+    model: str = ''
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    raw_message: dict | None = None
+    latency_ms: int = 0
+    cached: bool = False
