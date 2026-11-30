@@ -140,14 +140,52 @@
 
 ## 2.3 依赖关系
 
+**摘要（原清单保留）**：
+
 ```
 Types ← 所有模块（被依赖最多，所以改动代价最高）
-Tracer ← 所有模块（横切）
+Tracer ← Orchestrator / Planner / Auctioneer / Agent / QualityGate（必打）；Conflict 可选；其余不发起 span
 StateStore ← Orchestrator / Gate / Conflict
 LLMGateway ← Planner / Gate / Agent
 ToolSandbox ← Agent
 其他：Orchestrator → 全部（中枢）
 ```
+
+### N×N 直接依赖矩阵（W2 汇总，2026-11-29 定稿）
+
+只画**直接依赖**；间接调用（如 Orchestrator 经 Agent 用 ToolSandbox）不画线。读法：行依赖列，例如 `Au` 行 `Ty` 列 ✓ = Auctioneer 依赖 Types。
+
+`Ty`=Types，`Pl`=Planner，`Au`=Auctioneer，`Ag`=Agent，`Or`=Orchestrator，`QG`=QualityGate，`Co`=ConflictResolver，`TS`=ToolSandbox，`BT`=BuiltinTools，`LLM`=LLMGateway，`SS`=StateStore，`Tr`=Tracer，`AM`=AgentMemory，`EB`=EventBus，`EF`=EvalFramework。
+
+| 依赖方 \ 被依赖方 | Ty | Pl | Au | Ag | Or | QG | Co | TS | BT | LLM | SS | Tr | AM | EB | EF |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Ty | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| Pl | ✓ | · | · | · | · | · | · | · | · | ✓ | · | ✓ | · | · | · |
+| Au | ✓ | · | · | ✓ | · | · | · | · | · | · | · | ✓ | ✓ | · | · |
+| Ag | ✓ | · | · | · | · | · | · | ✓ | · | ✓ | · | ✓ | ✓ | · | · |
+| Or | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | · | · | · | ✓ | ✓ | ✓ | ✓ | · |
+| QG | ✓ | · | · | · | · | · | · | · | · | ✓ | ✓ | ✓ | · | · | · |
+| Co | ✓ | · | · | · | · | ✓ | · | · | · | · | ✓ | · | · | · | · |
+| TS | ✓ | · | · | · | · | · | · | · | ✓ | · | · | · | · | · | · |
+| BT | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| LLM | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| SS | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tr | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| AM | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| EB | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
+| EF | ✓ | · | · | · | ✓ | · | · | · | · | · | ✓ | · | · | · | · |
+
+> 图例：✓ = 已确认的直接依赖（双方报告或代码可见）；· = 无直接依赖。本轮无待确认项。
+>
+> **已确认（2026-11-29）**：
+> - `Conflict → StateStore`：`detect` 读取 events / artifacts 做冲突检测。
+> - `Conflict → QualityGate`：语义矛盾「并行对比取优」时，两份产出送 Gate 评分（§5.6）。
+> - `AgentMemory`：`ExecutionRecord` 用内部字典存，不依赖 StateStore；`record` 由 Orchestrator 调用，`performance` 由 Auctioneer 调用，`reference` 由 Agent 调用。
+> - `QualityGate` 行：Types / LLMGateway / StateStore / Tracer 均 ✓。构造器注入 `judge` 与 `store`；L2 调裁判、L3 遍历已有成果物，Tracer 必打（gate / schema / semantic / impact）。
+> - `QualityGate` 与 `Conflict → QG` 目前是接口依赖意图：`QualityGate.review` 仍是放行骨架（W5 落三层），`ConflictResolver` 的 `detect/resolve` 仍是骨架（W6 接线）。
+> - `Tracer` 列：必打 5 个模块（Orchestrator / Planner / Auctioneer / Agent / QualityGate）为 ✓；Conflict 可选，当前未加 §5.10 树节点，先记 ·；Types 零依赖；LLMGateway / ToolSandbox / BuiltinTools / StateStore / AgentMemory / EventBus / Eval 只提供字段，不发起 span。当前代码尚未逐模块接入，W7 落地打点。
+>
+> 口径说明：矩阵按 §2.2 的 15 个模块（含 Types / BuiltinTools / EvalFramework）列；W2.md 的「12 个模块」指需冻结接口的业务模块，不含这三个，二者不是同一口径。
 
 **禁止的依赖方向**（违反会导致循环依赖）：
 
@@ -248,13 +286,60 @@ TERMINAL_STATUSES = frozenset({DONE, FAILED, REPLANNED, IMPOSSIBLE})
 
 | 当前 | 允许转到 | 触发者 |
 |---|---|---|
-| PENDING | BIDDING, IMPOSSIBLE | Orchestrator |
-| BIDDING | RUNNING, IMPOSSIBLE, PENDING | Orchestrator |
+| PENDING | BIDDING | Orchestrator |
+| BIDDING | RUNNING；PENDING（ALL_BUSY 等空闲 / 首次有 scale 建议放宽后重发）；IMPOSSIBLE（NO_MATCH / TOOLS_MISSING / 放宽后仍无人） | Orchestrator |
 | RUNNING | REVIEWING, FAILED | Orchestrator |
-| REVIEWING | DONE, PENDING（重试）, REPLANNED（重试耗尽）, FAILED | Orchestrator |
+| REVIEWING | DONE, PENDING（重试）, REPLANNED（重规划完成，已被子任务替代）, FAILED（重规划失败 / 不可恢复） | Orchestrator |
 | DONE / FAILED / REPLANNED / IMPOSSIBLE | **（终态，不可转出）** | — |
 
 **违反此表的转移视为 bug**，测试中应有断言。
+
+> **无人应标的分支（§3.13）**：
+> - `ALL_BUSY`：保持 PENDING 等空闲，不消耗放宽额度；超过 `MAX_BUSY_WAIT_SECONDS`（默认 180s）时主循环 stalled 退出，Task 仍为 PENDING（不伪造终态）。
+> - `NO_MATCH` / `TOOLS_MISSING`：直接 IMPOSSIBLE，不浪费一轮放宽。
+> - `DECLINED`（有 scale 建议）：首次放宽后 PENDING；再无人 → IMPOSSIBLE。
+
+### 状态转移图
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+
+    PENDING --> BIDDING : 开始竞标
+
+    BIDDING --> RUNNING : 中标
+    BIDDING --> PENDING : ALL_BUSY 等空闲 / 首次放宽后重发
+    BIDDING --> IMPOSSIBLE : NO_MATCH / TOOLS_MISSING / 放宽后仍无人
+
+    RUNNING --> REVIEWING : 产出成果物
+    RUNNING --> FAILED : 执行异常
+
+    REVIEWING --> DONE : 门控通过
+    REVIEWING --> PENDING : 不通过，重试未耗尽
+    REVIEWING --> REPLANNED : 重规划完成，已被替代
+    REVIEWING --> FAILED : 重规划失败 / 不可恢复
+
+    DONE --> [*]
+    FAILED --> [*]
+    REPLANNED --> [*]
+    IMPOSSIBLE --> [*]
+
+    note left of PENDING
+        只有 Orchestrator 能写 Task.status
+        （ADR-02）
+    end note
+
+    note right of REPLANNED
+        TERMINAL_STATUSES：
+        DONE / FAILED / REPLANNED / IMPOSSIBLE
+        漏掉任意一个 → 主循环死循环（D-05）
+        重试耗尽只触发重规划；
+        新子任务创建并改接下游后才置 REPLANNED（D-06）；
+        重规划失败 → FAILED。
+    end note
+```
+
+> 该图与上表逐条对应；终态由 `TERMINAL_STATUSES` 判定，漏掉任意一个主循环都无法退出（D-05）。
 
 ## 3.4 TaskDAG
 
@@ -485,6 +570,50 @@ class CapabilityProfile(BaseModel):
 
 > W3 由 R1 与 R5 一起细化（`tools` 是否需要带参数/权限级别）。当前形状对齐 `BaseAgent` 现有构造参数，保证接口不缺。
 
+## 3.13 AuctionResult（竞标结果）
+
+> Auctioneer 的返回类型。`Bid | None` 装不下「为什么没人接」，所以 `None` 的原因与放宽建议随结果一起返回（ADR-16）。
+> 本节四个类型由 `tests/test_domain_model.py` 双向守护：文档写了代码必须有，代码有的文档必须写。
+
+**`NoBidReason`（无人竞标原因）**
+
+| 成员 | 值 | 含义 | Orchestrator 的动作 |
+|---|---|---|---|
+| `ALL_BUSY` | `all_busy` | 有能力接，但全部忙 | 等待重试；不放宽、不判 IMPOSSIBLE；超过 `MAX_BUSY_WAIT_SECONDS` → 主循环 stalled 退出 |
+| `NO_MATCH` | `no_match` | 没有 Agent 的 task_types 覆盖 | 直接 IMPOSSIBLE（放宽救不了） |
+| `TOOLS_MISSING` | `tools_missing` | 类型匹配，required_tools 不足 | 直接 IMPOSSIBLE，缺口写进日志（不自动削 required_tools） |
+| `DECLINED` | `declined` | 能接且空闲，但 bid() 返回 None | 放宽资源后重发 |
+
+**`BidRejection`（单个 Agent 未出价的原因）**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `agent_id` | `str` | 未出价的 Agent |
+| `reason` | `NoBidReason \| None` | 能力维度结论；`None` 表示能力没问题 |
+| `busy` | `bool` | 时间维度事实，与 `reason` 正交 |
+| `detail` | `str` | 具体缺什么，供日志使用 |
+
+**`RelaxHint`（一条放宽建议）**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `field` | `str` | 目标字段名，闭集见 §5.2 |
+| `action` | `Literal['scale', 'drop']` | `scale` 放大倍数 / `drop` 去掉该项。**当前只产生 `scale`**：`drop` 等于降低能力门槛，需人工确认 |
+| `value` | `float` | `scale` 时的倍数 |
+| `detail` | `str` | 代价说明，如「去掉 code_run 意味着产出未经执行验证」 |
+
+**`AuctionResult`（一轮竞标的完整结果）**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `contract_id` | `str` | 本轮竞标的契约 |
+| `winner` | `Bid \| None` | 中标 Bid；无人竞标为 `None` |
+| `winner_score` | `float \| None` | 加权分；未评分时为 `None`，不是 0（ADR-04） |
+| `bids` | `list[Bid]` | 本轮收到的全部出价（含落选） |
+| `rejections` | `list[BidRejection]` | 每个未出价 Agent 的原因 |
+| `reason` | `NoBidReason \| None` | `winner` 为 `None` 时必填 |
+| `relax_hints` | `list[RelaxHint]` | 结构化放宽建议；`quality_threshold` 永不出现 |
+
 ---
 
 # 4. 核心流程
@@ -493,14 +622,15 @@ class CapabilityProfile(BaseModel):
 
 ```
 T+0      CLI 接收目标
-T+50     Planner 分解（LLM 1 次调用，2~5s）
+T+50ms   Planner 分解（LLM 1 次调用，2~5s）
 T+3s     DAG 就绪 → 取 ready_tasks
 T+3s     对每个 ready task：造 Contract → 广播 → 收 Bid → 仲裁
+         无人应标：ALL_BUSY 等空闲；NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE；DECLINED 首次放宽后重发，仍无人 → IMPOSSIBLE
 T+3s     授标 → 提交 Executor（线程池）
 T+3s~    Agent 执行（ReAct 循环，每步 1 次 LLM 调用）
 T+...    成果物 → QualityGate（L1 本地 / L2 LLM 裁判 2s / L3 比对）
          通过 → 归档，Task=DONE
-         不通过 → retry_count++ ；< max 则回 PENDING；否则重规划
+         不通过 → retry_count++ ；< max 则回 PENDING；否则触发重规划（完成后置 REPLANNED；失败置 FAILED）
 T+...    每轮结束：冲突检测（增量）
 T+...    全部终态 → 合并结果 → 输出
 ```
@@ -508,11 +638,91 @@ T+...    全部终态 → 合并结果 → 输出
 > ⚠️ **时间直觉**：一次真实执行是 **分钟级**（不是秒级）。
 > 所以任何"在主循环里同步调用 LLM"的写法都会让系统卡死（ADR-09）。
 
+### 时序图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CLI
+    participant O as Orchestrator
+    participant PL as Planner
+    participant AU as Auctioneer
+    participant EX as 线程池
+    participant AG as Agent
+    participant G as QualityGate
+    participant CR as ConflictResolver
+
+    CLI->>O: run(goal)
+    O->>PL: plan(goal, context)
+    PL-->>O: TaskDAG 〔1 次 LLM，2~5s〕
+
+    loop 直到 dag.all_terminal()
+        O->>O: ready_tasks()：PENDING 且依赖全 DONE
+
+        alt 有就绪任务
+            loop 每个就绪任务
+                O->>O: 造 Contract（task_type 必带）
+                O->>O: BIDDING
+                O->>AU: auction(contract, agents)
+                AU-->>O: AuctionResult（winner + reason + relax_hints）〔竞标 0 次 LLM，ADR-11〕
+                alt 无人应标
+                    alt reason == ALL_BUSY
+                        O->>O: PENDING（等空闲；不放宽、不判 IMPOSSIBLE）
+                        Note over O: 本轮无派发 → 退避等待，避免空转
+                    else 有 relax_hints 且首次
+                        O->>O: PENDING（按建议放宽资源后重发）
+                    else 无可放宽之处 / 已放宽过
+                        O->>O: IMPOSSIBLE
+                    end
+                else 中标
+                    O->>O: RUNNING
+                    O-)EX: submit(execute)〔不阻塞〕
+                    EX->>AG: execute(contract)〔ReAct，每步 1 次 LLM〕
+                    AG-->>EX: Artifact
+                    O->>O: REVIEWING
+                    EX-)G: review(artifact, contract)〔异步线程，ADR-09〕
+                    Note over G: L1 格式（0 LLM）<br/>L2 裁判（1 次 LLM，约 2s）<br/>L3 影响（0 LLM）
+                    G--)EX: QualityResult
+                    EX--)O: 完成结果
+                    alt 门控通过
+                        O->>O: DONE
+                    else 不通过且 retry_count < max_retries
+                        O->>O: retry_count++ → PENDING
+                    else 重试耗尽
+                        O->>O: 触发重规划
+                        alt 重规划成功
+                            O->>O: REPLANNED（下游改接新叶子）
+                        else 重规划失败
+                            O->>O: FAILED
+                        end
+                    end
+                end
+            end
+            O->>CR: detect(dag, store)〔每轮增量〕
+            CR-->>O: Conflict[]
+        else 无就绪任务
+            O->>CR: detect(dag, store)
+            CR-->>O: Conflict[]
+            alt 有冲突
+                O->>CR: resolve(conflict, dag)
+            else 无冲突且图未完成
+                Note over O: stalled：warning + 返回部分结果
+            end
+        end
+    end
+
+    O-->>CLI: RunResult
+```
+
+> Gate 用异步箭头标出（ADR-09）；主循环只负责派发与收结果，全程不同步调用 LLM。
+
 ## 4.2 主循环伪代码
 
 ```python
 def run(goal):
     dag = planner.plan(goal)                  # 1 次 LLM
+    relaxed: set[str] = set()                 # 无人竞标只放宽重发一次；不写 Task 字段
+    busy_since: dict[str, float] = {}          # task_id → 首次等空闲的 monotonic 时间
 
     while not dag.all_terminal():             # ← 用 all_terminal，不是 all_done
         ready = dag.ready_tasks()
@@ -525,21 +735,51 @@ def run(goal):
                 break                          # 必须有的出口
             continue
 
-        # 派发：不阻塞
-        inflight = []
+        # 派发：不阻塞。忙碌过滤在 Auctioneer 内部完成（ADR-10），调用方不要预先筛
+        dispatched = False
+        stalled = False
         for task in ready:
-            contract = contracts.create(task)
+            # relaxed 时只放大资源（deadline_steps / max_tokens），不动 quality_threshold
+            contract = contracts.create(task, relaxed=task.id in relaxed)
             dag.update_status(task.id, BIDDING)
-            winner = auctioneer.auction(contract, agents, busy_set)
-            if winner is None:
-                dag.update_status(task.id, IMPOSSIBLE); continue
+            award = auctioneer.auction(contract, agents)
+            if award.winner is None:
+                if award.reason is ALL_BUSY:
+                    # 等得到：不放宽、不判 IMPOSSIBLE；按墙钟等，超限让主循环 stalled 退出
+                    now = monotonic()
+                    first = busy_since.setdefault(task.id, now)
+                    waited = now - first
+                    if waited >= MAX_BUSY_WAIT_SECONDS:
+                        log.error('task=%s 已等 %.1fs 仍没有空闲 Agent', task.id, waited)
+                        stalled = True
+                        dag.update_status(task.id, PENDING)
+                        break
+                    dag.update_status(task.id, PENDING)
+                elif award.relax_hints and task.id not in relaxed:
+                    relaxed.add(task.id)
+                    dag.update_status(task.id, PENDING)   # 下一轮按建议放宽资源重发
+                else:
+                    dag.update_status(task.id, IMPOSSIBLE)
+                continue
+            busy_since.pop(task.id, None)
+            relaxed.discard(task.id)              # 中标后清掉放宽标记，后续重试重新计算
             dag.update_status(task.id, RUNNING)
-            inflight.append(executor.submit(agent_execute, contract, winner))
+            dispatched = True
+            inflight.append(executor.submit(agent_execute, contract, award.winner))
+
+        if stalled:
+            log.error('调度停滞：等待空闲超过 MAX_BUSY_WAIT_SECONDS，返回部分结果')
+            break
 
         # 收集：随便谁完成都处理（异步，不在主循环里调 LLM）
         for done in executor.drain_completed():
             gate_result = done.gate_result        # Gate 已在线程里跑完
             handle_result(done.task, gate_result, dag)
+
+        if not dispatched:
+            # 本轮一个都没派发（全在忙 / 全被挡）→ 必须退避，否则 PENDING 任务会被反复重拍空转。
+            # 没有这一步，ALL_BUSY 会在几百毫秒内把 200 轮额度烧光。
+            sleep(RETRY_BACKOFF_SECONDS)
 ```
 
 ## 4.3 就绪判定
@@ -558,10 +798,13 @@ ready(task) ⟺ task.status == PENDING
 |---|---|
 | 全部任务进入终止态 | 正常结束，按 `done/total` 算完成率 |
 | 无就绪任务 + 图未完成 + 无冲突 | **stalled**：记 error 日志，返回部分结果（`success=False`） |
+| ALL_BUSY 等待超过 `MAX_BUSY_WAIT_SECONDS` | **stalled**：记 error，Task 保持 PENDING，返回 `success=False`；`metrics['stalled']=True` |
 | 无就绪任务 + 有冲突 | 消解冲突后继续 |
 | 超过全局步数上限（默认 200 轮） | 强制结束，标记 `aborted` |
 
 > **必须实现 stalled 出口**。没有它，程序会"看起来正常结束"但只完成了 1/4 —— 这是最难发现的一类 bug。
+>
+> `RunResult.metrics` 额外包含 `pending` 与 `stalled`：调用方不用翻日志就能区分「全忙停滞」和普通失败。
 
 ## 4.5 并发控制
 
@@ -571,6 +814,7 @@ ready(task) ⟺ task.status == PENDING
 | Agent 互斥              | 同一 Agent 不能并行执行两个 Task               |
 | **忙碌 Agent 在竞标阶段就过滤** | 不要在提交后才排队（见 ADR-10）                  |
 | 超时                    | 每 Task wall-clock 超时（默认 180s），超时视为失败 |
+| 等空闲上限                 | `MAX_BUSY_WAIT_SECONDS`，默认取 `DEFAULT_TASK_TIMEOUT_SECONDS`（180s）；按墙钟算，不按轮数；至少覆盖一个任务超时窗口，W4 换成任务完成事件后删除轮询 |
 | 取消                    | 支持全局 cancel，向所有在跑任务发取消信号             |
 
 ## 4.6 异常分类与处理矩阵（**必读**）
@@ -581,7 +825,7 @@ ready(task) ⟺ task.status == PENDING
 | **配置错误**   | 401 无权限、404 模型不存在                   | **立即失败**，不重试，报错退出      | 否          |
 | **产出不合格**  | Schema 不通过、语义不达标                    | 重试（带结构化反馈）             | **是**      |
 | **执行超时**   | Agent 超过 deadline_steps / wall time | 重试（放宽约束）或重规划           | **是**      |
-| **无人竞标**   | 无 Agent 匹配                          | 放宽资源约束后重发一轮            | 否          |
+| **无人竞标** | 全忙 / 没人会 / 缺工具 / 拒标 | ALL_BUSY 等空闲（超限 stalled）；NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE；DECLINED 首次放宽后重发 | 否 |
 | **依赖永不满足** | 上游 REPLANNED 但未改接                   | 视为 stalled             | —          |
 | **代码 bug** | `KeyError`、`AttributeError`         | **不吞**，向上抛，记 error     | 否          |
 
@@ -696,13 +940,17 @@ def replan(self, failed, reason):
 | 广播契约给可用 Agent | Agent 是否出价 |
 | 收集、校验 Bid | 执行 |
 | 综合评分并授标 | 失败处理 |
-| 无竞标时的重发策略 | — |
+| 无竞标时的诊断与放宽建议（重发由 Orchestrator 执行） | — |
+
+> 无竞标时 Auctioneer **不改任何状态**，只返回 `AuctionResult`：`reason` 说明「没人会 / 都忙着 / 被拒」，
+> `relax_hints` 给出可放宽的字段。Contract 的放宽与重新广播由 Orchestrator 执行（Task 状态只能由 Orchestrator 写，ADR-02）。
+> 忙碌判定（`is_busy`）**只读**，唯一写方是 Orchestrator，且在 submit 之前写（ADR-10 / ADR-16）。
 
 ### 接口
 
 ```python
 class Auctioneer:
-    def auction(self, contract: Contract, agents: list[BaseAgent]) -> Bid | None: ...
+    def auction(self, contract: Contract, agents: list[BaseAgent]) -> AuctionResult: ...
     def score(self, bid: Bid, contract: Contract) -> float: ...
     def history(self, contract_id: str) -> list[Bid]: ...
 ```
@@ -760,15 +1008,67 @@ class Auctioneer:
 
 ```python
 class BaseAgent(ABC):
+    def __init__(
+        self,
+        agent_id: str,
+        name: str,
+        task_types: list[str],
+        llm: LLMGateway,
+        sandbox: ToolSandbox,
+        tools: list[str] | None = None,
+        memory: AgentMemory | None = None,
+    ) -> None: ...
+
     agent_id: str
     name: str
     task_types: list[str]
     tools: list[str]
     is_busy: bool
 
-    def bid(self, contract: Contract) -> Bid | None: ...
+    def bid(self, contract: Contract) -> Bid | None:
+        '''评估是否参与竞标；不参与返回 None，不抛业务异常。
+
+        返回 None 的情况：
+        - contract.task_type 不在 self.task_types 中，且 self.task_types 不含 '*'；
+        - contract.constraints.required_tools 未被 self.tools 覆盖。
+
+        返回 Bid 时填四个字段：
+        - capability：按 task_type 与工具覆盖做纯规则匹配，不含历史（§5.2）；
+        - confidence：有历史用 success_rate / avg_quality 计算，无历史取先验 0.5（§5.11）；
+        - estimated_cost：有历史用 avg_cost，无历史按 task_type 给默认值；
+        - plan：执行思路，可为空字符串。
+
+        本方法不调 LLM（ADR-11）；记忆读取失败只记 warning，按“无历史”处理，仍返回 Bid。
+        '''
+
     @abstractmethod
-    def execute(self, contract: Contract) -> Artifact: ...
+    def execute(self, contract: Contract) -> Artifact:
+        '''执行契约：拼 messages → llm.chat → 有 tool_calls 就执行并回填 → 无 tool_calls 或步数耗尽退出。
+
+        成功路径：
+        - 模型返回空 tool_calls：取 content 组装 Artifact，quality 留 None（ADR-04）。
+        - 达到 contract.deadline_steps：返回部分成果物，content 取最后一条 assistant content
+          （可能为空），feedback 记“达到 deadline_steps”，不返回 None。
+        - finish_reason='length'：输出被截断，不当作完整回答，按部分产出处理。
+
+        工具路径：
+        - ToolCall.args_error 非空：不执行工具，把错误作为该条 tool 消息的内容回填；
+        - 工具执行失败：不抛异常，用 ToolResult.content（已含 "Error: ..."）回填对应 tool 消息；
+        - 沙箱自身抛异常：在 Agent 这里兜住，记 warning，转成 "Error: ..." 字符串，循环继续。
+
+        回填约束：
+        - assistant 消息优先用 LLMResponse.raw_message 原样回填（含全部 tool_calls）；
+          为 None 时用 content / tool_calls 按 OpenAI 格式重建；
+        - 每个 tool 消息必须带对应 ToolCall.id 作为 tool_call_id；
+        - 模型一次返回 N 个 tool_calls，就回填 N 条 tool 消息，不能漏。
+
+        异常与边界：
+        - LLM 网关重试后仍失败等基础设施异常 → raise LLMError，由 Orchestrator 转任务失败，
+          不再进入 QualityGate；
+        - 本方法不修改 Task 状态（ADR-02），不写 Artifact.quality；
+        - 结束时生成 ExecutionRecord(steps, tokens, success=None, quality=None)，由 Orchestrator
+          门控后回写 success / quality。
+        '''
 ```
 
 ### 核心算法：ReAct 循环
@@ -828,6 +1128,25 @@ class Orchestrator:
     def status(self) -> SystemStatus: ...
 ```
 
+### 配套类型：SystemStatus
+
+`status()` 的返回快照。字段对应 `Orchestrator.status()` docstring 承诺的三件事：
+各状态任务计数（`task_counts`）、在跑任务（`inflight_task_ids`）、已用预算（`used_tokens`）。
+
+与 `RunResult` 的区别：`RunResult` 是执行结束后的最终结果，`SystemStatus` 是运行中的实时快照。
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `running` | `bool` | 是 | — | 主循环是否正在执行；唯一必填字段 |
+| `goal` | `str \| None` | 否 | `None` | 当前执行目标；空闲时为 `None` |
+| `trace_id` | `str \| None` | 否 | `None` | 当前 trace；空闲时为 `None` |
+| `task_counts` | `dict[str, int]` | 否 | 8 个状态全为 0 | 各状态任务数；键为 `TaskStatus` 的值 |
+| `inflight_task_ids` | `list[str]` | 否 | `[]` | `RUNNING` + `REVIEWING`，不含 `PENDING` / `BIDDING` |
+| `busy_agent_ids` | `list[str]` | 否 | `[]` | 当前 `is_busy=True` 的 Agent id |
+| `used_tokens` | `int \| None` | 否 | `None` | 已用 token 合计；`None` 表示网关未报告，不能当 0 |
+
+**口径**：`inflight_task_ids` 含 `REVIEWING`（ADR-09 Gate 异步，排查卡死需具体 id）；`busy_agent_ids` 与它不是同一件事（Agent 在 `execute()` 返回后释放）；展示层判断未知须用 `is None`（JS 中 `=== null`）。
+
 ### 核心算法
 
 见 4.2 伪代码。关键约束：
@@ -868,7 +1187,7 @@ class Orchestrator:
 
 ```python
 class QualityGate:
-    def __init__(self, judge: LLMGateway | None = None, store=None): ...
+    def __init__(self, judge: LLMGateway | None = None, store: StateStore | None = None): ...
     def review(self, artifact: Artifact, contract: Contract) -> QualityResult: ...
 ```
 
@@ -991,7 +1310,7 @@ class ToolSandbox:
 - `content` 失败时已带 `Error:` 前缀；`error` 只存结构化原因，避免消费方漏加前缀。
 - 不设 `tool_call_id`：`execute(tool_name, args)` 拿不到调用 ID，配对由 Agent 用当前 `call.id` 完成。
 
-**生产/消费**：由 `ToolSandbox.execute()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（把 `content` 回填为 tool 消息）；Tracer 只读 `duration_ms` / `truncated` 打 span。
+**生产/消费**：由 `ToolSandbox.execute()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（把 `content` 回填为 tool 消息）；`tool_call` span 由 Agent 发起，Tracer 只读 `duration_ms` / `truncated` 做属性，ToolSandbox 自己不发 span。
 
 #### SandboxLimits
 
@@ -1045,7 +1364,7 @@ list_max_depth: int = Field(default=3, ge=0)
 |---|---|---|
 | `file_read` | 路径必须在 workspace 内 | 单次 ≤ 100KB |
 | `file_write` | 同上 | 单次 ≤ 1MB |
-| `code_run` | `subprocess`，临时目录 cwd | timeout 30s，输出截断 10KB |
+| `code_run` | `subprocess`，临时目录 cwd | timeout 30s，输出截断 10,000 字符 |
 | `test_run` | 同 code_run | timeout 120s |
 | `list_dir` | workspace 内 | 深度 ≤ 3 |
 
@@ -1058,7 +1377,7 @@ list_max_depth: int = Field(default=3, ge=0)
 | `file_read` | `path: str` | 文件内容（≤100KB） | `Error: 路径越界` / `Error: 文件不存在` |
 | `file_write` | `path: str, content: str` | `OK: 已写入 N 字节` | `Error: 路径越界` / `Error: 写入失败` |
 | `list_dir` | `path: str` | 每行一个条目 | `Error: 路径越界` |
-| `code_run` | `code: str, language: str` | stdout + stderr（≤10KB） | `Error: 超时` / `Error: 非零退出 N` |
+| `code_run` | `code: str, language: str` | stdout + stderr（≤10,000 字符） | `Error: 超时` / `Error: 非零退出 N` |
 | `test_run` | `target: str` | 测试摘要（通过/失败数） | `Error: 超时` / `Error: 用例失败` |
 
 **三条统一约定**：
@@ -1124,7 +1443,7 @@ class LLMGateway:
 
 **约定**：
 
-- 本期只支持 function calling，`type` 固定为 `function`，不单独建字段；`raw_message` 保留原始结构。
+- 本期只支持 function calling，`type` 固定为 `function`，不单独建字段；原始消息见 `LLMResponse.raw_message`。
 - `args_error` 非空时，Agent 不应执行该工具，而应把错误作为 tool 结果回填给模型。
 
 **生产/消费**：由 `LLMGateway.chat()` 解析供应商响应时生产，随 `LLMResponse` 被 ReAct 循环消费。
@@ -1153,7 +1472,7 @@ class LLMGateway:
 - `finish_reason='length'`：输出被截断，消费方不得当作完整最终回答。
 - `ToolCall.args`：属于 §6 公约第 1 条允许的 `args` 协议边界例外。
 
-**生产/消费**：由 `LLMGateway.chat()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（`tool_calls` 驱动循环、`content` 收尾、`raw_message` 回填）；Tracer 消费 `model` / usage / `latency_ms` / `cached` 做归因。`complete()` 仍返回 `str`，不涉及 `LLMResponse`。
+**生产/消费**：由 `LLMGateway.chat()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（`tool_calls` 驱动循环、`content` 收尾、`raw_message` 回填）；`llm_call` span 由 Agent 发起，Tracer 只消费 `model` / usage / `latency_ms` / `cached` 做归因，LLMGateway 自己不发 span。`complete()` 仍返回 `str`，不涉及 `LLMResponse`。
 
 ### 必须实现的能力（团队项目的刚需）
 
@@ -1223,18 +1542,42 @@ CREATE TABLE events (
 ```
 goal（root）
 ├── plan
+├── replan
 ├── auction（每个 contract 一个）
 │   ├── bid（每个 agent 一个）
 │   └── award
 ├── execute（每个 task 一个）
-│   ├── llm_call（每次调用一个）
-│   ├── tool_call（每次工具一个）
+│   ├── llm_call（每次调用一个，由 Agent 发起）
+│   ├── tool_call（每次工具一个，由 Agent 发起）
 │   └── gate
 │       ├── schema
 │       ├── semantic
 │       └── impact
 └── merge
 ```
+
+**谁发起 span**：
+
+| 模块 | span | 说明 |
+|---|---|---|
+| Orchestrator | `goal` / `execute` / `merge` | 根 span、任务执行、合并 |
+| Planner | `plan` / `replan` | 首次分解与重规划 |
+| Auctioneer | `auction` / `bid` / `award` | 一个 contract 一轮 |
+| Agent | `llm_call` / `tool_call` | 由 Agent 发起；LLMGateway / ToolSandbox 只提供字段 |
+| QualityGate | `gate` / `schema` / `semantic` / `impact` | 三层校验及短路 |
+| ConflictResolver | `conflict.resolve`（可选） | 仅记录消解过程；要加先补上面的树节点 |
+
+**不发起 span**：
+
+| 模块 | 原因 |
+|---|---|
+| LLMGateway | 只提供 `usage` / `latency_ms`，由 Agent 的 `llm_call` span 消费 |
+| ToolSandbox | 只提供 `duration_ms` / `truncated`，由 Agent 的 `tool_call` span 消费 |
+| BuiltinTools | 由 ToolSandbox 调用，不单独发起 span；随所属 `tool_call` 记录 |
+| StateStore | 内存操作，耗时在微秒级 |
+| AgentMemory | 每个任务读写一次，画像由 Eval 聚合 |
+| EventBus | 同进程 pub/sub，不贡献可归因耗时 |
+| EvalFramework | 离线叶子，度量载体是 `EvalResult` |
 
 ### 必须采集的指标
 
@@ -1269,25 +1612,62 @@ class AgentMemory:
     def performance(self, task_type: str) -> AgentPerformance | None: ...
 ```
 
+> `ExecutionRecord` 存在 `AgentMemory` 内部字典里，不写 StateStore；StateStore 只存成果物和事件。
+> 调用方：`record` 由 Orchestrator 门控后回写；`performance` 由 Auctioneer 竞标时读取；`reference` 由 Agent 执行时读取。
+
 ### 四类数据结构
 
 | 结构 | 关键字段 | 用途 |
 |---|---|---|
-| `ExecutionRecord` | task_id / contract_id / task_type / steps / tokens / **success** / **quality** / feedback | 原始执行记录 |
-| `AgentPerformance` | total_tasks / success_rate / avg_cost / avg_steps / avg_quality | 能力画像，供竞标评分使用 |
+| `ExecutionRecord` | 见下方「ExecutionRecord 字段」 | 原始执行记录 |
+| `AgentPerformance` | 见下方「AgentPerformance 字段」 | 能力画像，供竞标评分使用 |
 | `FailurePattern` | task_type / common_feedback / occurrence_count | 同类失败累计 ≥2 次时提炼，注入后续 prompt |
 | `SuccessTemplate` | task_type / description / steps / quality | 成功案例，按 quality 排序取最优 |
+
+#### ExecutionRecord 字段
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `record_id` | `str` | 否 | `default_factory=lambda: new_id('rec')` | 唯一标识 |
+| `task_id` | `str` | 是 | — | 关联的任务 ID |
+| `agent_id` | `str` | 是 | — | 执行该任务的 Agent ID |
+| `contract_id` | `str` | 是 | — | 关联的契约 ID |
+| `task_type` | `str` | 是 | — | 任务类型；`AgentMemory` 的聚合键 |
+| `success` | `bool \| None` | 否 | `None` | 是否成功；`None` 表示门控尚未回写 |
+| `quality` | `float \| None` | 否 | `None` | 质量得分；未评分时为 `None`（ADR-04） |
+| `steps` | `int` | 否 | `0` | 消耗的执行步数 |
+| `tokens` | `int` | 否 | `0` | 消耗的 token 数 |
+| `feedback` | `str \| None` | 否 | `None` | 结构化反馈（原 `error_msg`）；无反馈为 `None`，`FailurePattern` 依赖它 |
+| `created_at` | `float` | 否 | `default_factory=time.time` | 时间戳 |
+
+#### AgentPerformance 字段
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `agent_id` | `str` | 是 | — | Agent 标识 |
+| `task_type` | `str` | 是 | — | 任务类型；与 `agent_id` 构成复合键，一条画像 = 一个 Agent 在一个任务类型上的表现 |
+| `total_tasks` | `int` | 否 | `0` | 总执行次数 |
+| `success_rate` | `float \| None` | 否 | `None` | 历史成功率；`total_tasks=0` 时为 `None` |
+| `avg_quality` | `float \| None` | 否 | `None` | 平均质量；无评分时为 `None` |
+| `avg_steps` | `float \| None` | 否 | `None` | 平均执行步数；无数据时为 `None` |
+| `avg_cost` | `float \| None` | 否 | `None` | 平均 token 成本；无数据时为 `None` |
+
+> `AgentMemory` 聚合时必须跳过 `success is None` 的记录；上表任一统计量为 `None` 表示「没有数据」，Auctioneer 不得当 0 使用。
 
 ### 写入时序（**决定记忆是否真正生效**）
 
 ```
 Agent.execute() 结束
-  → 生成 ExecutionRecord（此时 success 与 quality 尚不可知）
+  → 生成 ExecutionRecord（success / quality 均为 None）
   → Orchestrator 在 QualityGate 给出结论后回写：
         record.success = gate_result.passed
         record.quality = gate_result.score
+        record.steps / record.tokens = 执行记录
+        record.feedback = gate_result.feedback
   → 调用 memory.record(record)
 ```
+
+> `success is None` 的记录表示门控尚未回写；`AgentMemory` 聚合时必须跳过，否则会污染 `success_rate`。
 
 > ⚠️ **失效模式（必须避免）**：若在 `execute()` 内部写入记忆，且将 `success` 硬编码为 `True`，
 > 则 `success_rate` 恒为 1.0、`avg_quality` 恒为 0，
@@ -1310,7 +1690,7 @@ if ref:
 ```
 confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 动态表现   = 0.5 × success_rate + 0.5 × avg_quality
-无历史记录 → 动态表现取先验值 0.5（不得取 0，否则新 Agent 永远无法出价）
+无历史记录，或 success_rate / avg_quality 为 None → 对应项与整体动态表现取先验值 0.5（不得取 0，否则新 Agent 永远无法出价）
 ```
 
 ### 失效模式分析
@@ -1318,6 +1698,7 @@ confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 | 现象 | 根因 | 对策 |
 |---|---|---|
 | 历史学习不生效 | `success` 硬编码、`quality` 未回写 | 由 Orchestrator 在门控后回写 |
+| `success=None` 被计入聚合 | 记录在门控前生成 | 聚合前跳过 `success is None` |
 | 新 Agent 永不出价 | 无历史导致 confidence 偏低 | 无历史时取先验 0.5 |
 | 失败模式库无限膨胀 | 无去重与上限 | 同类型仅保留 1 条，总数 ≤ 20 |
 | 注入内容挤占上下文 | 参考文本过长 | 硬性限制 300 字 |
@@ -1328,6 +1709,7 @@ confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 - [ ] 记录一条失败执行后，`success_rate` 下降
 - [ ] 门控后回写 quality，`avg_quality` 随之变化
 - [ ] 无历史时 `confidence` 不为 0
+- [ ] `total_tasks=0` 时统计量为 `None`，Auctioneer 回退先验 0.5
 - [ ] 同类失败 2 次后生成 `FailurePattern`
 - [ ] 注入文本长度 ≤ 300 字
 
@@ -1366,6 +1748,209 @@ class BenchmarkTask(BaseModel):
 > **强制要求**：`success_criteria` 中不得出现「结论有意义」「表述清晰」这类无法程序化的条目。
 > 确需人工判断的，必须移入 `needs_human_label`。
 
+> **W2 定稿**：上方结构是最小示意。定稿在它基础上补 `benchmark_id`（报告外键）与 `optimal_steps`（步骤效率的分母），
+> 并明确 `EvalConfig` / `EvalResult`（§6 尚未定义清单中的另外两个）。
+> 本节只定字段，**不改 `core/types.py`**（由 R1 统稿合入）。
+
+### 三个类型总览（谁生产、谁消费）
+
+| 类型 | 生产方 | 消费方 |
+|---|---|---|
+| `BenchmarkTask` | R8 手工撰写，存于 `eval/benchmarks/__init__.py` 的 `BENCHMARKS` | `runner.run()`、报告生成器 |
+| `EvalConfig` | 实验者（R8）在实验脚本里显式构造 | `runner.run()`、对比表 |
+| `EvalResult` | `eval/runner.py` 的 `run()`（唯一生产点） | 报告生成器（JSON / Markdown）、W8 对比表 |
+| `MetricStat` | `runner.run()` 跨重复轮汇总时 | 报告生成器 |
+
+> `MetricStat` 是为满足「中位数 + 范围」拆出的支撑类型（理由见本节末尾），不属三个主类型，
+> 但它出现在 `EvalResult.metrics` 的元素类型里，必须一起定，否则 `EvalResult` 没法落地。
+
+#### BenchmarkTask（基准任务定义）
+
+「一道题」的完整定义。人工撰写、一次固定；改它等于换数据集，所有历史报告的口径随之失效。
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `benchmark_id` | `str` | 是 | — | 报告外键，取 §13.1 的编号（`B1`/`B2`/`B3`）；同一编号不得复用 |
+| `name` | `str` | 是 | — | 人读名称，如「Todo API 生成」 |
+| `goal` | `str` | 是 | — | 原样交给 `Orchestrator.run(goal)`，不加工、不补充提示词 |
+| `difficulty` | `Literal['easy', 'medium', 'hard']` | 是 | — | 难度分层；报告按难度分组，避免「只挑简单题」涨分 |
+| `success_criteria` | `dict` | 是 | — | 可程序化判据（键 = 判据名，值 = 阈值/期望），由判定器逐条执行 |
+| `needs_human_label` | `list[str]` | 否 | `[]` | 无法程序化判定的项；非空时须人工标注并记录标注人，否则该基准不计入对比 |
+| `optimal_steps` | `int` | 是 | — | 人工预设的最优步骤数，作 `step_efficiency` 的分母（§5.12 指标表的「benchmark 预设」） |
+
+**校验约束**：
+
+```python
+benchmark_id: str = Field(min_length=1)
+difficulty: Literal['easy', 'medium', 'hard']
+success_criteria: dict = Field(min_length=1)   # 空判据 = 永远通过，必须拒
+needs_human_label: list[str] = Field(default_factory=list)
+optimal_steps: int = Field(gt=0)               # 为 0 会让步骤效率除零
+```
+
+**不变量**：
+
+- `success_criteria` 非空，且每条都能落到一条可执行判定；出现「有意义 / 清晰 / 合理 / 完整」这类主观词，由校验器拒绝（对应本节测试点第 4 条）。
+- 判据只能引用产物与测试结果（文件存在、测试退出码、端点能否 import），不得引用「评语」。
+- `optimal_steps` 与 `success_criteria` 必须来自同一份人工预演；改判据就要重估 `optimal_steps`，两者不能分开漂移。
+
+**生产 / 消费**：由 R8 在 `eval/benchmarks/__init__.py` 的 `BENCHMARKS: dict[str, BenchmarkTask]` 中手工生产（W8 至少 3 个，难度覆盖 easy / medium / hard）。消费方只有两个：`runner.run()` 用它取 `goal` 去跑、用 `success_criteria` 判成功、用 `optimal_steps` 算步骤效率；报告生成器用 `benchmark_id` 做列名与外键。系统运行时其余模块不感知此类型——它是评估层的输入，不进 `Contract`。
+
+#### EvalConfig（实验配置）
+
+一次实验的「旋钮」。只放会改变实验结果的参数；密钥、Base URL 属于环境（§11），不进配置，否则快照里会带出密钥。
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `config_id` | `str` | 是 | — | 配置标识，即报告 JSON 的 `config`（如 `contractnet_v1` / `single_agent_baseline`），对比表的列名 |
+| `model` | `str` | 否 | `'deepseek-chat'` | 执行模型；与 §11 `CONTRACTNET_MODEL` 同义 |
+| `judge_model` | `str` | 否 | `''` | 裁判模型；空串 = 与 `model` 相同（§11 强烈建议不同） |
+| `max_concurrent` | `int` | 否 | `4` | 并发上限；与 ADR-01 线程池、§11 默认值一致 |
+| `max_tokens` | `int` | 否 | `5000` | 每任务 token 上限，成本兜底 |
+| `max_rounds` | `int` | 否 | `200` | 全局步数上限，防不收敛时跑飞 |
+| `replay` | `bool` | 否 | `False` | 回放模式：用录制数据，不发真实请求 |
+| `budget_cny` | `float \| None` | 否 | `None` | 预算上限（元）；`None` = 不设，超限即中止 |
+
+**校验约束**：
+
+```python
+config_id: str = Field(min_length=1)
+max_concurrent: int = Field(default=4, ge=1)
+max_tokens: int = Field(default=5000, gt=0)
+max_rounds: int = Field(default=200, gt=0)
+budget_cny: float | None = Field(default=None, ge=0)
+```
+
+**不变量**：
+
+- 同一次对比中 `config_id` 互不相同；基准互相比较时以它作列。
+- 一个 `config_id` 一经出过报告就不可改值，只能新增一个 id——否则两张历史表挂着同一个名字、口径却不同。
+- 不设 `temperature` / `top_p`：§11 配置表无此项，本期由网关默认值固定；W8 若证明 5 次重复抖动过大，再走 RFC 加字段，不在冻结后偷偷加。
+- 不含 `api_key` / `base_url`：密钥与环境不进报告快照。
+
+**生产 / 消费**：由实验者（R8）在实验脚本里显式构造（一个基线一个 `config_id`）。消费方是 `runner.run()`：它按 `max_concurrent` 起线程池、按 `max_rounds` 设上限，并把**实际生效值**冻结进 `EvalResult.config_snapshot`；对比表生成器拿 `config_id` 当列名。配置对象本身不被复制进报告。
+
+#### EvalResult（runner 输出）
+
+一次「基准 × 配置 × N 次重复」的汇总，含中位数 / 范围与配置快照，是报告 JSON 的结构化来源。
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `benchmark_id` | `str` | 是 | — | 本次跑的基准，外键指向 `BenchmarkTask.benchmark_id` |
+| `config_id` | `str` | 是 | — | 本次用的配置，外键指向 `EvalConfig.config_id` |
+| `repeat` | `int` | 是 | — | **计划**重复轮数（即 `run(repeat=N)` 传入的值）。实际完成轮数 = `repeat - len(failures)`，可推导，**不单独存字段**（避免两个真相源） |
+| `metrics` | `dict[str, MetricStat]` | 是 | — | 指标名 → 中位数 / 最小值 / 最大值 / 样本数 |
+| `config_snapshot` | `dict` | 是 | — | 报告证据：`model` / `max_concurrent` / `commit` / 运行环境，用于复现 |
+| `failures` | `list[str]` | 否 | `[]` | 未完成的重复轮及原因（如「第 3 轮 LLM 超时」）。**一条对应且仅对应一个未完成轮**（同一轮的多个原因合并为一条），因此 `len(failures)` 唯一确定未完成轮数 |
+| `started_at` | `float` | 否 | `Field(default_factory=time.time)` | 开始时间戳（必须是工厂，见下方不变量） |
+| `duration_s` | `float` | 否 | `0.0` | 整轮墙钟耗时（秒），只作运维参考，不进指标对比 |
+
+**校验约束**：
+
+```python
+benchmark_id: str = Field(min_length=1)
+config_id: str = Field(min_length=1)
+repeat: int = Field(ge=1)
+metrics: dict[str, MetricStat] = Field(min_length=1)   # 空 metrics = 空报告，必须拒
+config_snapshot: dict = Field(min_length=1)            # 空快照 = 无法复现，必须拒
+failures: list[str] = Field(default_factory=list)
+started_at: float = Field(default_factory=time.time)   # ⚠️ 不能写 `= time.time()`
+duration_s: float = Field(default=0.0, ge=0)
+```
+
+**`metrics` 必含的键（8 个）**：= §9.2 指标定义（6 项）∪ §13.3 必须同时报（5 项）的**并集**，不多不少。
+缺任一项都可以被单指标刷分。
+
+| 键 | 含义 | 单位 |
+|---|---|---|
+| `success_rate` | 任务完成率 = DONE 数 / 总任务数 | 0–1 |
+| `first_pass_rate` | 首次通过率 = 一次 Gate 通过数 / 总任务数 | 0–1 |
+| `step_efficiency` | 步骤效率 = 实际总步数 / `optimal_steps`；1.0 为最优 | 比值 |
+| `avg_steps` | 平均步数 = 实际总步数 / 完成任务数 | 步 |
+| `tokens_per_task` | 总 token / 完成任务数 | token |
+| `duration_ms` | 每任务平均耗时 | 毫秒 |
+| `replan_rate` | 重规划率 = 触发 REPLANNED 的任务数 / 总任务数 | 0–1 |
+| `conflict_detection_rate` | 冲突检出率 = 检出冲突数 / 注入冲突数 | 0–1 |
+
+| 键 | §9.2 定义项 | §13.3 必报项 |
+|---|---|---|
+| `success_rate` | 任务完成率 | 完成率 |
+| `first_pass_rate` | 首次通过率 | 首次通过率 |
+| `step_efficiency` | 步骤效率 | — |
+| `avg_steps` | — | 平均步数 |
+| `tokens_per_task` | Token 效率 | token |
+| `duration_ms` | — | 耗时（每任务平均，毫秒） |
+| `replan_rate` | 重规划率 | — |
+| `conflict_detection_rate` | 冲突检出率 | — |
+
+> 一行一个键，空栏表示该项不在对应清单里。
+
+> **`avg_steps` 与 `step_efficiency` 不重复，分母不同**：
+> - `avg_steps` = 实际总步数 / **完成任务数**，衡量单任务的绝对开销；
+> - `step_efficiency` = 实际总步数 / **`optimal_steps`**，衡量相对理论最优的倍数（1.0 为最优）。
+>
+> 不同难度的基准之间 `avg_steps` 不可横向比较，`step_efficiency` 可比。两个都报，
+> 因为「绝对开销」和「相对效率」回答不同问题：只报前者会被难基准拖累，只报后者可以靠挑简单基准刷分。
+
+> ✅ **口径已裁决（2026-11-27）**：报 **8 键**，= §9.2 六项 ∪ §13.3 五项 的并集，见上表。
+> §13.3 的「平均步数」对应 `avg_steps`（绝对值），与 §9.2 的 `step_efficiency`（比值）
+> 是两个不同指标，都要报。§13.3 本身仍只报 5 项，不改其措辞——那是验收标准。
+
+> **校验责任**：`EvalResult` 模型层只校验 `metrics` 非空；「8 键不多不少」和「零有效轮次」由 `eval/runner.py` 负责，不在 `model_validator` 里重复。`test_w2_types` 用单键做构造 smoke，不代表报告可以少键。
+
+**不变量**：
+
+- `metrics` 的值一律是 `MetricStat`；**不允许**把均值塞进 `median`，也不允许只报均值不报范围。
+- `metrics` / `config_snapshot` **不接受空字典**：空 `metrics` 等于交了一份空报告，空 `config_snapshot` 等于无法复现，所以两者必填、校验写成 `Field(min_length=1)`，**不设 `default_factory`**。
+- **指标样本缺失分两种，都不算「轮次失败」，都不记入 `failures`**：
+  - 部分成功轮没有样本（如未注入冲突的基准测不出 `conflict_detection_rate`）：指标照常汇总，
+    `n` 小于实际完成轮数；报告脚注标注 `n` 与实际完成轮数的差异。
+  - 所有成功轮都没有样本：该键**不出现**在 `metrics` 里（而不是写 `0`）；报告脚注注明「不适用 / 无数据」。
+  - `failures` **只记录未完成的轮次**。把指标缺失写进 `failures` 会让 `len(failures)` 变大，
+    反过来破坏 `实际完成轮数 = repeat - len(failures)` 这条恒等式。
+- `config_snapshot` 由 runner 在**运行时**从实际生效配置与 `git rev-parse HEAD` 生成，不得回抄 `EvalConfig` 的字面值；否则「报告无法复现」这条失效模式拦不住。
+- `started_at` 必须用 `Field(default_factory=time.time)`；写成 `started_at: float = time.time()` 会在**类定义时**只求值一次，所有实例共享同一个时间戳（§3 的 `created_at` 已是工厂写法，照抄即可）。
+- 单轮异常不 `raise`（§6 公约 3）：记入 `failures` 继续跑完剩余轮次；只有三种情况才抛：
+  「基准本身非法」「配置本身非法」「零有效轮次」（见下条）。
+- **零有效轮次必须抛，不得构造空报告**：当 `repeat - len(failures) == 0`（全部轮次都没拿到
+  `RunResult`）时，`runner.run()` 必须在构造 `EvalResult` **之前**抛出异常，不得构造
+  `metrics={}` 的结果。理由：空报告不是「零分」，是「没有结果」（同 ADR-04：未知 ≠ 0）。
+  `metrics` 的 `min_length=1` 保留作兜底，用于拦住**绕过 `run()` 的直接构造**；
+  它报出的 `too_short` 只是防御性校验，不能替代这里的语义错误。
+
+**生产 / 消费**：唯一生产点是 `eval/runner.py` 的 `run()`。消费方是报告生成器（JSON 与 Markdown 双份，字段与 §5.12 报告结构一一对应）与 W8 对比表；`Tracer` / `Orchestrator` 不消费它。`metrics.py` 不生产它——`metrics.py` 是纯函数，只算单轮的 `float`，汇总成 `MetricStat` 是 runner 的职责。
+
+#### MetricStat（支撑类型）
+
+为什么单独拆：报告要求「中位数 + 范围」，且必须能看出样本数。若用 `dict[str, float]`，`median` / `min` / `max` 三个键散落各处、拼错不报错，违反 §6 公约第 1 条。
+
+| 字段名 | 类型 | 必填 | 默认值 | 用途 |
+|---|---|---|---|---|
+| `median` | `float` | 是 | — | 中位数（报告主值） |
+| `min` | `float` | 是 | — | 最小值（范围下界） |
+| `max` | `float` | 是 | — | 最大值（范围上界） |
+| `n` | `int` | 是 | — | 参与统计的样本数（≤ `repeat - len(failures)`，即不超过实际完成轮数） |
+
+**校验约束**：
+
+```python
+n: int = Field(ge=1)               # 没有样本就不该有这条统计
+# median / min / max 为必填 float
+```
+
+**不变量**：
+
+- `min ≤ median ≤ max`；`n ≥ 1`；`n <= EvalResult.repeat - len(EvalResult.failures)`
+  （一个指标最多在每一轮贡献一个样本，所以上限是**实际完成轮数**，不是计划轮数）。
+- `n < repeat - len(failures)` 时，说明该指标在部分**成功轮**里没有样本，**不算丢样本**、
+  **不记入 `failures`**；报告脚注标注 `n` 与实际完成轮数的差异。具体原因（如该基准未注入冲突）
+  由**基准定义**或**评测日志**补注——`EvalResult` 不含承载原因字段，不要求从它推导。
+- 实际完成轮数由 `repeat - len(failures)` 唯一确定（依赖上文字段定义「一条对一轮」），
+  不再单独校验，也不新增字段。
+- JSON 严格按 §5.12 的形状只输出 `{median, min, max}`；`n` 只出现在 Markdown 报告的脚注，不改动已公布的报告结构。
+
+**生产 / 消费**：由 `runner.run()` 在跨重复轮汇总时生产；报告生成器序列化消费。`metrics.py` 不产出 `MetricStat`（它只返回单轮 `float`）。
+
 ### 指标计算规格（`metrics.py`）
 
 | 指标 | 计算式 | 数据来源 |
@@ -1391,12 +1976,21 @@ def run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalRe
   "benchmark": "B1",
   "config": "contractnet_v1",
   "repeat": 5,
-  "success_rate":    {"median": 0.80, "min": 0.60, "max": 1.00},
-  "tokens_per_task": {"median": 12345, "min": 9800, "max": 15000},
-  "step_efficiency": {"median": 1.32, "min": 1.10, "max": 1.60},
+  "metrics": {
+    "success_rate":           {"median": 0.80,  "min": 0.60,  "max": 1.00},
+    "first_pass_rate":        {"median": 0.60,  "min": 0.40,  "max": 0.80},
+    "step_efficiency":        {"median": 1.32,  "min": 1.10,  "max": 1.60},
+    "avg_steps":              {"median": 8.0,   "min": 6.0,   "max": 12.0},
+    "tokens_per_task":        {"median": 12345, "min": 9800,  "max": 15000},
+    "duration_ms":            {"median": 42000, "min": 31000, "max": 58000},
+    "replan_rate":            {"median": 0.10,  "min": 0.00,  "max": 0.20},
+    "conflict_detection_rate":{"median": 0.95,  "min": 0.80,  "max": 1.00}
+  },
   "config_snapshot": {"model": "...", "max_concurrent": 4, "commit": "..."}
 }
 ```
+
+> 示例省略 `failures` / `started_at` / `duration_s`；`metrics` 必须包含上表 8 个键，不得只报其中几个。
 
 ### 失效模式分析
 
@@ -1435,6 +2029,12 @@ class EventBus(Protocol):
     def drain(self) -> list[Event]: ...
 ```
 
+> `subscribe(topic)` 是协议要求的最小形态，返回迭代器，调用方必须消费；内存实现额外提供 `on(topic, callback)` 做同步回调，回调异常只记日志，不改变协议调用方式。
+
+> **生命周期**：内存实现不提供 `unsubscribe` / `close`，订阅者生命周期 = 进程；`drain()` 之前事件会保留。W4 接 Orchestrator 前若需要动态退订，必须先改协议（走 RFC），不要只在实现里加私有方法。
+
+**topic 约定**：topic 取 `event.event_type.value`（如 `task_created`）；`'*'` 表示订阅全部。事件没有独立的 topic 字段（§3 已冻结），因此不按 `task_id` / `trace_id` 分频道。
+
 ### 实现策略（ADR-13）
 
 | 阶段 | 实现 | 说明 |
@@ -1458,9 +2058,9 @@ class EventBus(Protocol):
 
 ### 测试点
 
-- [ ] 发布的事件能被 `drain()` 取出，且顺序正确
-- [ ] 订阅回调抛异常不影响发布方
-- [ ] 替换实现时，调用方代码无需改动
+- [x] 发布的事件能被 `drain()` 取出，且顺序正确
+- [x] 订阅回调抛异常不影响发布方
+- [x] 替换实现时，调用方代码无需改动
 
 ---
 
@@ -1475,7 +2075,7 @@ plan(goal: str, context: PlanContext | None = None) -> TaskDAG
 replan(failed_task: Task, reason: str) -> tuple[TaskDAG, list[str]]
 
 # ── Auctioneer ──
-auction(contract: Contract, agents: list[BaseAgent]) -> Bid | None
+auction(contract: Contract, agents: list[BaseAgent]) -> AuctionResult
 score(bid: Bid, contract: Contract) -> float
 history(contract_id: str) -> list[Bid]
 
@@ -1506,8 +2106,8 @@ complete(prompt: str, **opts) -> str
 chat(messages: list[dict], tools=None, **opts) -> LLMResponse
 
 # ── StateStore ──
-save_artifact(a: Artifact) -> str
-get_artifact(id: str) -> Artifact | None
+save_artifact(artifact: Artifact) -> str
+get_artifact(artifact_id: str) -> Artifact | None
 all_artifacts() -> list[Artifact]
 log_event(e: Event) -> None
 events(trace_id: str | None = None) -> list[Event]
@@ -1540,10 +2140,10 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 ### 尚未定义的类型（W2 冻结时定稿）
 
-`PlanContext`、`SystemStatus`、`Resolution`、`ToolResult`、`SandboxLimits`、`LLMResponse`、`Event`、`ExecutionRecord`、`AgentPerformance`、`BenchmarkTask`、`EvalConfig`、`EvalResult`
+`Resolution`
 
-> 这些类型目前只以名字出现在本章与第 5 章，尚未在 `core/types.py` 落地。
-> 接口冻结前必须逐个定稿，否则相关接口无法编写测试。
+> 除 `Resolution`（延 W6）外，W2 的 12 个类型已全部落 `core/types.py`。
+> 本轮新增支撑类型：`ToolCall`（`LLMResponse.tool_calls` 的元素，字段见 `types.py`，§5.8 文档已合并（PR #15））、`MetricStat`（`EvalResult.metrics` 的元素，见 §5.12），两者已登记。
 
 ---
 
@@ -1551,18 +2151,18 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 | 模块 | 文件 | 状态 | 与本章规格的差距 |
 |---|---|---|---|
-| Planner | `core/planner.py` | 骨架 | `context` 无类型标注（待 `PlanContext`）；分解为写死模板（W3）；`replan` 未实现（W5） |
-| Auctioneer | `core/auctioneer.py` | 骨架 | `auction` 未用 `score` 加权，且平分时胜负取决于 agents 顺序（W3） |
+| Planner | `core/planner.py` | 骨架 | 分解为写死模板（W3）；`replan` 未实现（W5） |
+| Auctioneer | `core/auctioneer.py` | 骨架 | `auction` 未用 `score` 加权；精确匹配之间仍按 agents 顺序，通配已由 `_is_exact_match` 优先（W3） |
 | Agent | `core/agent.py` | 骨架 | `bid` 返回固定值；`execute` 未走 ReAct（W3） |
-| Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；`status` 无返回标注（待 `SystemStatus`） |
+| Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
 | QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
 | ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
-| ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `str` 待改 `ToolResult` |
-| LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；`chat` 返回标注待 `LLMResponse` |
-| StateStore | `memory/store.py` | 可用 | 内存实现；`log_event` 仍收 `dict`（W2 改 `Event`）；生产路径暂无事件写入方（W4） |
+| ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `ToolResult` 已补标注 |
+| LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补 |
+| StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
 | Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
 | AgentMemory | `memory/agent_memory.py` | 未创建 | W5–W7 |
-| EventBus | `core/event_bus.py` | 未创建 | W2 随接口冻结定稿 |
+| EventBus | `core/event_bus.py` | 可用 | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期 |
 | BuiltinTools | `tools/builtins.py` | 未创建 | W3，Agent 执行依赖 |
 | EvalFramework | `eval/` | 空壳 | 目录与 `__init__.py` 已存在，无实现；W8 |
 
@@ -1591,6 +2191,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | **ADR-13** | 通信层形态                   | **抽象接口 + 内存实现**    | 单进程下 Redis 不增加能力；抽象层已隔离二期变化点      | 直接引入 Redis → 约 40h，且调试复杂度上升 |
 | **ADR-14** | 对比基线数量                  | **单 Agent + 一个现成框架（硬性）** | 可回答"是否优于成熟方案"，同时控制复现成本           | 复现两个框架 → 约 40h，易陷入调试    |
 | **ADR-15** | 指标目标值                   | **完成率 ≥80%、Token 降 ≥25%（基于 5 次重复中位数）** | 3 个基准任务上 85% 等同全过，无容错空间         | 维持 85%/30% → 数据难以成立        |
+| **ADR-16** | 无人竞标时怎么把「为什么」交给调度器 | **`auction` 直接返回 `AuctionResult`（`reason` + `relax_hints`）；`is_busy` 只读、单一来源** | `Bid \| None` 装不下原因；另开 `diagnose()` 会二次查询到已变化的 `is_busy`，并把预筛规则复制成两份。一次返回让调用方必须处理 `reason` | 事后补一个诊断接口 → 诊断会说谎、规则必然漂移；由调用方预筛忙碌 → 把 Auctioneer 变瞎，分不清「没人会」和「都忙」 |
 
 ---
 

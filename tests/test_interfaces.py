@@ -18,6 +18,7 @@ import pytest
 
 from contractnet.core.planner import Planner
 from contractnet.core.types import Bid, Conflict, ConflictType, Contract, RunResult
+from contractnet.core.types import Event
 
 DOC = pathlib.Path(__file__).resolve().parent.parent / 'docs' / '04-design.md'
 
@@ -38,6 +39,9 @@ MODULES: dict[str, tuple[str, str | None]] = {
     'EventBus': ('contractnet.core.event_bus', 'EventBus'),
     'EvalFramework': ('eval.runner', None),
 }
+
+# 已知未创建的模块白名单：创建后必须从集合移除，否则这里会红。
+EXPECTED_UNCREATED = {'AgentMemory', 'EvalFramework'}
 
 
 def _parse_chapter6() -> dict[str, list[str]]:
@@ -97,18 +101,68 @@ def test_design_chapter6_matches_code():
             if not hasattr(target, method):
                 missing.append(f'{module_name}.{method}')
 
+    assert set(skipped) == EXPECTED_UNCREATED, (
+        f'未创建模块与白名单不一致：多出 {set(skipped) - EXPECTED_UNCREATED}，'
+        f'缺少 {EXPECTED_UNCREATED - set(skipped)}（创建模块后请更新白名单）'
+    )
     assert not missing, f'文档有、代码无：{missing}（未创建模块已跳过：{skipped}）'
+
+
+def test_frozen_signatures_keep_names_and_annotations():
+    '''W2 冻结的签名不能被悄悄改名或去掉返回标注。'''
+    from contractnet.core.planner import Planner
+    from contractnet.core.quality_gate import QualityGate
+    from contractnet.llm.gateway import LLMGateway
+    from contractnet.memory.store import StateStore
+    from contractnet.observability.tracer import Tracer
+    from contractnet.tools.sandbox import ToolSandbox
+
+    cases = [
+        (Planner, 'plan', ('self', 'goal', 'context')),
+        (ToolSandbox, 'execute', ('self', 'tool_name', 'args')),
+        (LLMGateway, 'chat', ('self', 'messages', 'tools', 'opts')),
+        (StateStore, 'save_artifact', ('self', 'artifact')),
+        (StateStore, 'get_artifact', ('self', 'artifact_id')),
+        (StateStore, 'all_artifacts', ('self',)),
+        (Tracer, 'span', ('self', 'name', 'attrs')),
+        (QualityGate, '__init__', ('self', 'judge', 'store')),
+        (QualityGate, 'review', ('self', 'artifact', 'contract')),
+    ]
+    for target, method, expected_params in cases:
+        sig = inspect.signature(getattr(target, method))
+        assert tuple(sig.parameters) == expected_params, (
+            f'{target.__name__}.{method} 参数名变了：{tuple(sig.parameters)}'
+        )
+        for name, param in sig.parameters.items():
+            if name == 'self' or param.kind in (
+                inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL
+            ):
+                continue
+            assert param.annotation is not inspect._empty, (
+                f'{target.__name__}.{method} 的参数 {name} 缺类型标注'
+            )
+        assert sig.return_annotation is not inspect._empty, (
+            f'{target.__name__}.{method} 缺返回标注'
+        )
 
 
 # ──────────────────────────────────────────────
 # 失败路径：设计文档 §6 公约第 4 条「任何接口的失败路径都要有测试」
 # ──────────────────────────────────────────────
 class _FakeAgent:
-    '''最小 Agent 桩：只实现竞标所需的部分。'''
+    '''最小 Agent 桩：只实现 Auctioneer 阶段 1 会读到的部分。
 
-    def __init__(self, agent_id: str, task_types: list[str]) -> None:
+    ⚠️ tools / is_busy 不是可选的：Auctioneer 的预筛会读它们，
+       替身缺字段会在新增能力匹配规则时立刻 AttributeError。
+    '''
+
+    def __init__(
+        self, agent_id: str, task_types: list[str], tools: list[str] | None = None
+    ) -> None:
         self.agent_id = agent_id
         self.task_types = task_types
+        self.tools = tools or []
+        self.is_busy = False
 
     def bid(self, contract: Contract) -> Bid:
         return Bid(contract_id=contract.contract_id, agent_id=self.agent_id, capability=0.5)
@@ -162,9 +216,10 @@ def test_wildcard_agent_does_not_win_on_tie():
     contract = _contract().model_copy(update={'task_type': 'code'})
 
     for ordering in (agents, list(reversed(agents))):
-        winner = Auctioneer().auction(contract, ordering)
-        assert winner is not None
-        assert winner.agent_id == 'agent_coder', f'列表顺序 {[a.agent_id for a in ordering]} 下派错人'
+        res = Auctioneer().auction(contract, ordering)
+        assert res.winner is not None
+        ids = [a.agent_id for a in ordering]
+        assert res.winner.agent_id == 'agent_coder', f'列表顺序 {ids} 下派错人'
 
 
 def test_orchestrator_cancel_and_status_raise():
@@ -191,25 +246,22 @@ def test_store_events_filter_hit_and_miss():
     from contractnet.memory.store import StateStore
 
     store = StateStore()
-    store.log_event({'trace_id': 'aaa', 'name': 'e1'})
-    store.log_event({'trace_id': 'bbb', 'name': 'e2'})
+    store.log_event(Event(trace_id='aaa', event_type="task_created"))
+    store.log_event(Event(trace_id='bbb', event_type="task_created"))
 
-    assert [e['name'] for e in store.events('aaa')] == ['e1']
+    assert [e.trace_id for e in store.events('aaa')] == ['aaa']
     assert store.events('no-such-trace') == []
     assert len(store.events()) == 2
 
 
 def test_store_events_filter_survives_model_events():
     '''W2 事件改为模型后，过滤不能静默返回空。'''
-
-    class _Event:
-        trace_id = 'aaa'
-
     from contractnet.memory.store import StateStore
 
     store = StateStore()
-    store.log_event(_Event())
+    store.log_event(Event(trace_id='aaa', event_type='task_created'))
     assert len(store.events('aaa')) == 1
+    assert store.events('other-trace') == []
 
 
 # ──────────────────────────────────────────────

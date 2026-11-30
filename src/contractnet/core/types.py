@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+logger = logging.getLogger(__name__)
 
 
 def new_id(prefix: str) -> str:
@@ -33,7 +36,7 @@ class TaskStatus(str, Enum):
     RUNNING = 'running'          # 执行中
     REVIEWING = 'reviewing'      # 质量门控中
     DONE = 'done'                # 完成
-    FAILED = 'failed'            # 失败（重试耗尽）
+    FAILED = 'failed'            # 失败：重规划失败 / 资源耗尽后不可恢复
     REPLANNED = 'replanned'      # 已被子任务替代
     IMPOSSIBLE = 'impossible'    # 无人能接
 
@@ -77,15 +80,25 @@ class TaskDAG(BaseModel):
         self.tasks[task.task_id] = task
 
     def ready_tasks(self) -> list[Task]:
-        '''返回所有「自己是 PENDING」且「依赖全是 DONE」的任务。'''
+        '''返回所有「自己是 PENDING」且「依赖全是 DONE」的任务。
+
+        依赖缺失视为不满足并记 warning（§4.3），不能静默当成就绪。
+        '''
         ready: list[Task] = []
         for task in self.tasks.values():
             if task.status is not TaskStatus.PENDING:
                 continue
+            missing = [dep for dep in task.depends_on if dep not in self.tasks]
+            if missing:
+                logger.warning(
+                    '任务 %s 的依赖不存在：%s，视为未就绪',
+                    task.task_id,
+                    missing,
+                )
+                continue
             deps_ok = all(
                 self.tasks[dep].status is TaskStatus.DONE
                 for dep in task.depends_on
-                if dep in self.tasks
             )
             if deps_ok:
                 ready.append(task)
@@ -102,6 +115,14 @@ class TaskDAG(BaseModel):
     def update_status(self, task_id: str, status: TaskStatus) -> None:
         if task_id in self.tasks:
             self.tasks[task_id].status = status
+
+
+class PlanContext(BaseModel):
+    '''Planner 分解任务的输入上下文（§5.1 / §6）。'''
+
+    existing_files: list[str] = Field(default_factory=list)
+    available_task_types: list[str] = Field(default_factory=list)
+    historical_tasks: list[Task] = Field(default_factory=list)
 
 
 # ──────────────────────────────────────────────
@@ -166,6 +187,53 @@ class Bid(BaseModel):
     confidence: float = 0.5          # 置信度 [0,1]（不要用 LLM 自报，用历史成功率）
     plan: str = ''
 
+# ──────────────────────────────────────────────
+# 竞标结果（Auctioneer 的返回类型）
+# ──────────────────────────────────────────────
+class NoBidReason(str, Enum):
+    '''无人竞标的四种原因。只有 ALL_BUSY 是「等得到」的。'''
+    ALL_BUSY      = 'all_busy'        # 有能力接，但全忙 → 等，别放宽
+    NO_MATCH      = 'no_match'        # 没有 task_types 覆盖 → 放宽救不了
+    TOOLS_MISSING = 'tools_missing'   # 类型匹配，required_tools 不够，可以给放宽建议
+    DECLINED      = 'declined'        # 能接、也空着，但 bid() 主动拒了
+
+
+class BidRejection(BaseModel):
+    '''一个 Agent 没出价的原因。busy 与 reason 正交，别混进枚举。'''
+    agent_id: str
+    reason: NoBidReason | None = None   # None = 能力没问题（只是忙）
+    busy: bool = False
+    detail: str = ''
+
+
+class RelaxHint(BaseModel):
+    '''一条放宽建议。只描述，不执行——改 Contract 重发由 Orchestrator 执行。'''
+    field: str                                # 'max_steps' / 'max_tokens' / 'required_tools'
+    action: Literal['scale', 'drop'] = 'scale'
+    value: float = 1.5                        # scale 的倍数；drop 时忽略
+    detail: str = ''
+
+
+class AuctionResult(BaseModel):
+    '''一轮竞标的完整结果。替掉 Bid | None，让 None 也能带话。'''
+    contract_id: str
+    winner: Bid | None = None
+    winner_score: float | None = None          # 未评分时 None，不是 0（ADR-04）
+    bids: list[Bid] = Field(default_factory=list)
+    rejections: list[BidRejection] = Field(default_factory=list)
+    reason: NoBidReason | None = None          # winner is None 时必填
+    relax_hints: list[RelaxHint] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def reason_required_when_no_winner(self):
+        '''不变量：winner 为空时 reason 必填。
+
+        「无人竞标」这个结论必须带原因，便于 Orchestrator 分清
+        「没人会」和「都忙着」，又会退化成把忙当 IMPOSSIBLE 的老 bug。
+        '''
+        if self.winner is None and self.reason is None:
+            raise ValueError('winner 为空时必须给出 reason：这轮到底为什么没人接')
+        return self
 
 # ──────────────────────────────────────────────
 # 成果物
@@ -265,6 +333,24 @@ class RunResult(BaseModel):
     metrics: dict = Field(default_factory=dict)
 
 
+class SystemStatus(BaseModel):
+    '''Orchestrator.status() 的运行中快照（§5.4 / §6，W7 实现）。
+
+    与 RunResult 的区别：RunResult 是执行结束后的结果；
+    SystemStatus 是执行进行中的状态，可随时读取。
+    '''
+
+    running: bool
+    goal: str | None = None
+    trace_id: str | None = None
+    task_counts: dict[str, int] = Field(
+        default_factory=lambda: {status.value: 0 for status in TaskStatus}
+    )
+    inflight_task_ids: list[str] = Field(default_factory=list)  # RUNNING + REVIEWING
+    busy_agent_ids: list[str] = Field(default_factory=list)
+    used_tokens: int | None = None  # None = 网关未报告，不能当 0
+
+
 # ──────────────────────────────────────────────
 # 事件（日志与回放）
 # ──────────────────────────────────────────────
@@ -317,10 +403,10 @@ class CapabilityProfile(BaseModel):
 
 
 # ──────────────────────────────────────────────
-# R5：工具沙箱（04-design.md §5.7）
+# 工具配套类型
 # ──────────────────────────────────────────────
 class ToolResult(BaseModel):
-    '''一次工具调用的结果；工具错误不抛异常，用 success=False 表达。'''
+    '''工具执行结果（§5.7）。由 ToolSandbox.execute() 产出。'''
 
     tool_name: str
     success: bool
@@ -332,7 +418,7 @@ class ToolResult(BaseModel):
 
 
 class SandboxLimits(BaseModel):
-    '''ToolSandbox 的资源上限。'''
+    '''工具沙箱的资源限制（§5.7）。'''
 
     max_file_read_bytes: int = Field(default=102_400, gt=0)
     max_file_write_bytes: int = Field(default=1_048_576, gt=0)
@@ -343,10 +429,10 @@ class SandboxLimits(BaseModel):
 
 
 # ──────────────────────────────────────────────
-# R5：LLM 网关（04-design.md §5.8）
+# LLM 配套类型
 # ──────────────────────────────────────────────
 class ToolCall(BaseModel):
-    '''模型发起的一次工具调用。'''
+    '''模型要求执行的一次工具调用（§5.8）。'''
 
     id: str
     name: str
@@ -355,7 +441,7 @@ class ToolCall(BaseModel):
 
 
 class LLMResponse(BaseModel):
-    '''LLMGateway.chat() 的统一返回。'''
+    '''LLMGateway.chat() 的一次回复（§5.8）。'''
 
     content: str
     tool_calls: list[ToolCall] = Field(default_factory=list)
@@ -367,3 +453,84 @@ class LLMResponse(BaseModel):
     raw_message: dict | None = None
     latency_ms: int = 0
     cached: bool = False
+
+
+# ──────────────────────────────────────────────
+# 记忆配套类型
+# ──────────────────────────────────────────────
+class ExecutionRecord(BaseModel):
+    '''一次执行的记录（§5.11）。门控后由 Orchestrator 回写。'''
+
+    record_id: str = Field(default_factory=lambda: new_id('rec'))
+    task_id: str
+    agent_id: str
+    contract_id: str
+    task_type: str
+    success: bool | None = None
+    quality: float | None = None
+    steps: int = 0
+    tokens: int = 0
+    feedback: str | None = None
+    created_at: float = Field(default_factory=time.time)
+
+
+class AgentPerformance(BaseModel):
+    '''一个 Agent 在一个 task_type 上的能力画像（§5.11）。'''
+
+    agent_id: str
+    task_type: str
+    total_tasks: int = 0
+    success_rate: float | None = None
+    avg_quality: float | None = None
+    avg_steps: float | None = None
+    avg_cost: float | None = None
+
+
+# ──────────────────────────────────────────────
+# 评估配套类型
+# ──────────────────────────────────────────────
+class BenchmarkTask(BaseModel):
+    '''一个基准任务的定义（§5.12）。'''
+
+    benchmark_id: str = Field(min_length=1)
+    name: str
+    goal: str
+    difficulty: Literal['easy', 'medium', 'hard']
+    success_criteria: dict = Field(min_length=1)
+    needs_human_label: list[str] = Field(default_factory=list)
+    optimal_steps: int = Field(gt=0)
+
+
+class EvalConfig(BaseModel):
+    '''一次实验的配置（§5.12）。'''
+
+    config_id: str = Field(min_length=1)
+    model: str = 'deepseek-chat'
+    judge_model: str = ''
+    max_concurrent: int = Field(default=4, ge=1)
+    max_tokens: int = Field(default=5000, gt=0)
+    max_rounds: int = Field(default=200, gt=0)
+    replay: bool = False
+    budget_cny: float | None = Field(default=None, ge=0)
+
+
+class MetricStat(BaseModel):
+    '''中位数 + 范围 + 样本数（§5.12）。'''
+
+    median: float
+    min: float
+    max: float
+    n: int = Field(ge=1)
+
+
+class EvalResult(BaseModel):
+    '''基准 × 配置 × N 次重复的汇总（§5.12）。'''
+
+    benchmark_id: str = Field(min_length=1)
+    config_id: str = Field(min_length=1)
+    repeat: int = Field(ge=1)
+    metrics: dict[str, MetricStat] = Field(min_length=1)
+    config_snapshot: dict = Field(min_length=1)
+    failures: list[str] = Field(default_factory=list)
+    started_at: float = Field(default_factory=time.time)
+    duration_s: float = Field(default=0.0, ge=0)

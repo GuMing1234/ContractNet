@@ -11,12 +11,20 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from contractnet.core.types import Artifact, Contract, QualityResult
+
+if TYPE_CHECKING:
+    from contractnet.llm.gateway import LLMGateway
+    from contractnet.memory.store import StateStore
 
 
 class QualityGate:
-    def __init__(self, judge_client=None, store=None) -> None:
-        self.judge_client = judge_client      # 裁判模型，必须和执行模型不同
+    def __init__(
+        self, judge: LLMGateway | None = None, store: StateStore | None = None
+    ) -> None:
+        self.judge = judge                     # 裁判模型，必须和执行模型不同
         self.store = store
 
     def review(self, artifact: Artifact, contract: Contract) -> QualityResult:
