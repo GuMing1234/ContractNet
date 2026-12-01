@@ -1685,7 +1685,7 @@ if ref:
 
 **注入约束**：单次注入 ≤ 300 字；优先注入「同类失败原因」，其次「成功案例的步数参考」。
 
-**检索方式**：按 `task_type` 精确匹配 + 关键词匹配。**本期不引入向量检索**（成本高、收益低）。
+**检索方式**：W3 按 `task_type` 精确匹配；关键词匹配与 `FailurePattern` / `SuccessTemplate` 一起在 W5 补。**本期不引入向量检索**（成本高、收益低）。
 
 ### 与竞标评分的关系
 
@@ -1714,6 +1714,7 @@ confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 - [ ] `total_tasks=0` 时统计量为 `None`，Auctioneer 回退先验 0.5
 - [ ] 同类失败 2 次后生成 `FailurePattern`
 - [ ] 注入文本长度 ≤ 300 字
+- [ ] 不同 `task_type` 的记录不会互相污染 `performance` / `reference`
 
 ---
 
@@ -2164,7 +2165,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补 |
 | StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
 | Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
-| AgentMemory | `memory/agent_memory.py` | 未创建 | W5–W7 |
+| AgentMemory | `memory/agent_memory.py` | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7 |
 | EventBus | `core/event_bus.py` | 可用 | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期 |
 | BuiltinTools | `tools/builtins.py` | 未创建 | W3，Agent 执行依赖 |
 | EvalFramework | `eval/` | 空壳 | 目录与 `__init__.py` 已存在，无实现；W8 |

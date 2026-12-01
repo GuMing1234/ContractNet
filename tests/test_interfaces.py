@@ -17,8 +17,7 @@ import re
 import pytest
 
 from contractnet.core.planner import Planner
-from contractnet.core.types import Bid, Conflict, ConflictType, Contract, RunResult
-from contractnet.core.types import Event
+from contractnet.core.types import Bid, Conflict, ConflictType, Contract, Event, RunResult
 
 DOC = pathlib.Path(__file__).resolve().parent.parent / 'docs' / '04-design.md'
 
@@ -41,7 +40,7 @@ MODULES: dict[str, tuple[str, str | None]] = {
 }
 
 # 已知未创建的模块白名单：创建后必须从集合移除，否则这里会红。
-EXPECTED_UNCREATED = {'AgentMemory', 'BuiltinTools', 'EvalFramework'}
+EXPECTED_UNCREATED = {'BuiltinTools', 'EvalFramework'}
 
 
 def _parse_chapter6() -> dict[str, list[str]]:
@@ -110,9 +109,11 @@ def test_design_chapter6_matches_code():
 
 def test_frozen_signatures_keep_names_and_annotations():
     '''W2 冻结的签名不能被悄悄改名或去掉返回标注。'''
+    
     from contractnet.core.planner import Planner
     from contractnet.core.quality_gate import QualityGate
     from contractnet.llm.gateway import LLMGateway
+    from contractnet.memory.agent_memory import AgentMemory
     from contractnet.memory.store import StateStore
     from contractnet.observability.tracer import Tracer
     from contractnet.tools.sandbox import ToolSandbox
@@ -124,6 +125,9 @@ def test_frozen_signatures_keep_names_and_annotations():
         (StateStore, 'save_artifact', ('self', 'artifact')),
         (StateStore, 'get_artifact', ('self', 'artifact_id')),
         (StateStore, 'all_artifacts', ('self',)),
+        (AgentMemory, 'record', ('self', 'record')),
+        (AgentMemory, 'performance', ('self', 'task_type')),
+        (AgentMemory, 'reference', ('self', 'task_type', 'limit')),
         (Tracer, 'span', ('self', 'name', 'attrs')),
         (QualityGate, '__init__', ('self', 'judge', 'store')),
         (QualityGate, 'review', ('self', 'artifact', 'contract')),
