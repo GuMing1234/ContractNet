@@ -1683,7 +1683,7 @@ if ref:
 
 **注入约束**：单次注入 ≤ 300 字；优先注入「同类失败原因」，其次「成功案例的步数参考」。
 
-**检索方式**：按 `task_type` 精确匹配 + 关键词匹配。**本期不引入向量检索**（成本高、收益低）。
+**检索方式**：W3 按 `task_type` 精确匹配；关键词匹配与 `FailurePattern` / `SuccessTemplate` 一起在 W5 补。**本期不引入向量检索**（成本高、收益低）。
 
 ### 与竞标评分的关系
 
@@ -1712,6 +1712,7 @@ confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 - [ ] `total_tasks=0` 时统计量为 `None`，Auctioneer 回退先验 0.5
 - [ ] 同类失败 2 次后生成 `FailurePattern`
 - [ ] 注入文本长度 ≤ 300 字
+- [ ] 不同 `task_type` 的记录不会互相污染 `performance` / `reference`
 
 ---
 
@@ -2149,22 +2150,22 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 ## 6.2 实现进度对照
 
-| 模块 | 文件 | 状态 | 与本章规格的差距 |
-|---|---|---|---|
-| Planner | `core/planner.py` | 骨架 | 分解为写死模板（W3）；`replan` 未实现（W5） |
-| Auctioneer | `core/auctioneer.py` | 骨架 | `auction` 未用 `score` 加权；精确匹配之间仍按 agents 顺序，通配已由 `_is_exact_match` 优先（W3） |
-| Agent | `core/agent.py` | 骨架 | `bid` 返回固定值；`execute` 未走 ReAct（W3） |
-| Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
-| QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
-| ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
-| ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `ToolResult` 已补标注 |
-| LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补 |
-| StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
-| Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
-| AgentMemory | `memory/agent_memory.py` | 未创建 | W5–W7 |
-| EventBus | `core/event_bus.py` | 可用 | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期 |
-| BuiltinTools | `tools/builtins.py` | 未创建 | W3，Agent 执行依赖 |
-| EvalFramework | `eval/` | 空壳 | 目录与 `__init__.py` 已存在，无实现；W8 |
+| 模块               | 文件                        | 状态     | 与本章规格的差距                                                                                                                                |
+| ---------------- | ------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Planner          | `core/planner.py`         | 骨架     | 分解为写死模板（W3）；`replan` 未实现（W5）                                                                                                            |
+| Auctioneer       | `core/auctioneer.py`      | 骨架     | `auction` 未用 `score` 加权；精确匹配之间仍按 agents 顺序，通配已由 `_is_exact_match` 优先（W3）                                                                |
+| Agent            | `core/agent.py`           | 骨架     | `bid` 返回固定值；`execute` 未走 ReAct（W3）                                                                                                      |
+| Orchestrator     | `core/orchestrator.py`    | 骨架     | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
+| QualityGate      | `core/quality_gate.py`    | 骨架     | 一律放行，三层校验未实现（W5）                                                                                                                        |
+| ConflictResolver | `core/conflict.py`        | 骨架     | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution`                                                                                  |
+| ToolSandbox      | `tools/sandbox.py`        | 骨架     | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `ToolResult` 已补标注                                                                                  |
+| LLMGateway       | `llm/gateway.py`          | 骨架     | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补                                                                                 |
+| StateStore       | `memory/store.py`         | 可用     | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4）                                                                                          |
+| Tracer           | `observability/tracer.py` | 可用     | `span` 已实现；`record_metric` 为桩（W8）                                                                                                       |
+| AgentMemory      | `memory/agent_memory.py`  | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7                                |
+| EventBus         | `core/event_bus.py`       | 可用     | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期                                                                                     |
+| BuiltinTools     | `tools/builtins.py`       | 未创建    | W3，Agent 执行依赖                                                                                                                           |
+| EvalFramework    | `eval/`                   | 空壳     | 目录与 `__init__.py` 已存在，无实现；W8                                                                                                            |
 
 > 状态含义：**可用** = 已能承担实际职责；**骨架** = 接口齐备、内部为占位实现；**空壳** = 仅有目录或空文件；**未创建** = 文件尚不存在。
 >

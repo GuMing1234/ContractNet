@@ -164,3 +164,28 @@ def test_reference_is_capped_at_300_chars():
 
     assert ref is not None
     assert len(ref) <= 300
+
+def test_task_type_isolation():
+    '''不同 task_type 的记录不能串到 performance / reference。'''
+    memory = AgentMemory('agent_a')
+    memory.record(make_record(task_type='code', success=True, quality=0.9, steps=2))
+    memory.record(make_record(task_type='doc', success=False, quality=None, feedback='文档缺失'))
+    memory.record(make_record(task_type='doc', success=False, quality=None, feedback='文档缺失'))
+
+    code_perf = memory.performance('code')
+    doc_perf = memory.performance('doc')
+
+    assert code_perf is not None
+    assert code_perf.total_tasks == 1
+    assert code_perf.success_rate == 1.0
+
+    assert doc_perf is not None
+    assert doc_perf.total_tasks == 2
+    assert doc_perf.success_rate == 0.0
+
+    # code 的参考里不能出现 doc 的失败原因
+    assert '文档缺失' not in (memory.reference('code') or '')
+    # doc 的参考里必须包含自己的失败原因
+    doc_ref = memory.reference('doc')
+    assert doc_ref is not None
+    assert '文档缺失' in doc_ref
