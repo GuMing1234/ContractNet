@@ -5,6 +5,12 @@ import logging
 from contractnet.core.types import Task, TaskDAG, TaskStatus
 
 
+def _advance(dag: TaskDAG, task: Task, *statuses: TaskStatus) -> None:
+    '''按合法路径推进，避免测试绕过状态机校验。'''
+    for status in statuses:
+        dag.update_status(task.task_id, status)
+
+
 def test_ready_tasks_respects_dependencies():
     dag = TaskDAG(goal='g')
     a = Task(description='a')
@@ -14,7 +20,11 @@ def test_ready_tasks_respects_dependencies():
 
     assert dag.ready_tasks() == [a]          # b 依赖 a，现在只有 a 能跑
 
-    dag.update_status(a.task_id, TaskStatus.DONE)
+    _advance(
+        dag, a,
+        TaskStatus.BIDDING, TaskStatus.RUNNING,
+        TaskStatus.REVIEWING, TaskStatus.DONE,
+    )
     assert dag.ready_tasks() == [b]          # a 完成后 b 才就绪
 
 
@@ -40,7 +50,7 @@ def test_all_terminal_includes_failed():
     dag.add(t)
     assert dag.all_terminal() is False
 
-    dag.update_status(t.task_id, TaskStatus.FAILED)
+    _advance(dag, t, TaskStatus.BIDDING, TaskStatus.RUNNING, TaskStatus.FAILED)
     assert dag.all_terminal() is True
 
 
@@ -48,7 +58,11 @@ def test_replanned_is_terminal():
     dag = TaskDAG(goal='g')
     t = Task(description='x')
     dag.add(t)
-    dag.update_status(t.task_id, TaskStatus.REPLANNED)
+    _advance(
+        dag, t,
+        TaskStatus.BIDDING, TaskStatus.RUNNING,
+        TaskStatus.REVIEWING, TaskStatus.REPLANNED,
+    )
     assert dag.all_terminal() is True
 
 
