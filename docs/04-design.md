@@ -292,7 +292,9 @@ TERMINAL_STATUSES = frozenset({DONE, FAILED, REPLANNED, IMPOSSIBLE})
 | REVIEWING | DONE, PENDING（重试）, REPLANNED（重规划完成，已被子任务替代）, FAILED（重规划失败 / 不可恢复） | Orchestrator |
 | DONE / FAILED / REPLANNED / IMPOSSIBLE | **（终态，不可转出）** | — |
 
-**违反此表的转移视为 bug**，测试中应有断言。
+`TaskDAG.update_status` 用 `ALLOWED_TRANSITIONS` 校验；非法转移或未知 `task_id` 抛异常，
+测试见 `tests/test_task_transitions.py`。这是有意的快速失败：状态机错误属于设计错误，
+不应被静默吞掉；`run()` 不捕获此类异常。
 
 > **无人应标的分支（§3.13）**：
 > - `ALL_BUSY`：保持 PENDING 等空闲，不消耗放宽额度；超过 `MAX_BUSY_WAIT_SECONDS`（默认 180s）时主循环 stalled 退出，Task 仍为 PENDING（不伪造终态）。
@@ -2151,6 +2153,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 | 模块 | 文件 | 状态 | 与本章规格的差距 |
 |---|---|---|---|
+| Types | `core/types.py` | 可用 | 33 类；`ready_tasks` / `all_terminal` / `update_status` 已实现；`update_status` 按 `ALLOWED_TRANSITIONS` 校验（W3 新增）；`Task.status` 仍为公开字段，可直接赋值绕过（W4）；转移测试见 `tests/test_task_transitions.py` |
 | Planner | `core/planner.py` | 骨架 | 分解为写死模板（W3）；`replan` 未实现（W5） |
 | Auctioneer | `core/auctioneer.py` | 骨架 | `auction` 未用 `score` 加权；精确匹配之间仍按 agents 顺序，通配已由 `_is_exact_match` 优先（W3） |
 | Agent | `core/agent.py` | 骨架 | `bid` 返回固定值；`execute` 未走 ReAct（W3） |

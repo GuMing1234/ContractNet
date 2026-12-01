@@ -59,7 +59,7 @@
 
 | 负责人 | 支撑内容 | 验收 |
 |---|---|---|
-| 宋旭涛 R1 | QG 构造器已统一为 `judge`；types / 签名；`update_status()` 转移校验；3.5 联调 | `test_interfaces` + `test_domain_model` + 转移校验测试通过 |
+| 宋旭涛 R1 | QG 构造器已统一为 `judge`；types / 签名；`update_status()` 转移校验已补；3.5 联调 | `test_interfaces` + `test_domain_model` + `test_task_transitions` 通过 |
 | 贺持 R7 | StateStore / AgentMemory 与 3.2 / 3.4 对接 | store / memory 测试通过 |
 | 朱亚全 R8 | Tracer 接口与 5 个必打 span 的接线位置；完整打点 W7 | 3.x 能拿到 span API，不阻塞 |
 

@@ -48,6 +48,30 @@ TERMINAL_STATUSES = frozenset({
     TaskStatus.IMPOSSIBLE,
 })
 
+# 唯一合法转移表（§3.3）。终态必须为空集，测试会校验它与 TERMINAL_STATUSES 一致。
+ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
+    TaskStatus.PENDING: frozenset({TaskStatus.BIDDING}),
+    TaskStatus.BIDDING: frozenset({
+        TaskStatus.RUNNING,
+        TaskStatus.PENDING,
+        TaskStatus.IMPOSSIBLE,
+    }),
+    TaskStatus.RUNNING: frozenset({
+        TaskStatus.REVIEWING,
+        TaskStatus.FAILED,
+    }),
+    TaskStatus.REVIEWING: frozenset({
+        TaskStatus.DONE,
+        TaskStatus.PENDING,
+        TaskStatus.REPLANNED,
+        TaskStatus.FAILED,
+    }),
+    TaskStatus.DONE: frozenset(),
+    TaskStatus.FAILED: frozenset(),
+    TaskStatus.REPLANNED: frozenset(),
+    TaskStatus.IMPOSSIBLE: frozenset(),
+}
+
 
 class Task(BaseModel):
     '''一个子任务。'''
@@ -113,8 +137,17 @@ class TaskDAG(BaseModel):
         return all(t.status in TERMINAL_STATUSES for t in self.tasks.values())
 
     def update_status(self, task_id: str, status: TaskStatus) -> None:
-        if task_id in self.tasks:
-            self.tasks[task_id].status = status
+        task = self.tasks.get(task_id)
+        if task is None:
+            raise KeyError(f'未知任务：{task_id}')
+
+        allowed = ALLOWED_TRANSITIONS[task.status]
+        if status not in allowed:
+            raise ValueError(
+                f'非法状态转移：{task.status.value} → {status.value}（任务 {task_id}）'
+            )
+
+        task.status = status
 
 
 class PlanContext(BaseModel):
