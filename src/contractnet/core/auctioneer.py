@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from contractnet.core.types import (
@@ -27,6 +28,15 @@ if TYPE_CHECKING:
 # 放宽后者是个静默无效的动作。
 RELAX_FACTOR = 1.5
 
+# 能力分（§5.2 阶段 2）：类型匹配 0.6 + 工具覆盖 0.4。
+W_TYPE_MATCH = 0.6
+W_TOOL_COVERAGE = 0.4
+# 通配 Agent 的 capability 整体乘 0.85，否则它总赢（§5.2 失效模式 / §3.12）。
+# ⚠️ 折的是整体，不是只折类型项：只折类型项的话，工具齐全的通配 Agent 会反超精确匹配者。
+WILDCARD_DISCOUNT = 0.85
+
+
+
 
 def _is_exact_match(agent, contract: Contract) -> bool:
     '''该 Agent 是否「精确匹配」这个契约，而不是靠通配 `'*'` 兜底。'''
@@ -37,11 +47,15 @@ def _is_exact_match(agent, contract: Contract) -> bool:
 
 class Auctioneer:
     def __init__(self) -> None:
-        # TODO(W3): 权重从配置读，不要写死在代码里
+        # TODO(W3): 权重从 config 读，不要写死在代码里（04-design.md §11 配置设计）。
         self.w_capability = 0.5
         self.w_cost = 0.2
         self.w_confidence = 0.3
         self._history: dict[str, list[Bid]] = {}
+        # 复盘用：契约 → {agent_id: 仲裁方实打的分}。不与 Bid 混存，
+        # Bid 里的 capability 保留 Agent 的自报值，两者的差额正是「自评是否虚高」的证据。
+        # TODO(W4): 与 _history 一起加锁 —— 线程池上线后多线程同时写会丢数据。
+        self._scores: dict[str, dict[str, float]] = {}
 
     def auction(self, contract: Contract, agents: list[BaseAgent]) -> AuctionResult:
         '''跑一轮竞标，返回完整结果（中标者 + 未中标原因 + 放宽建议）。
@@ -53,14 +67,9 @@ class Auctioneer:
            每一种都要能分别记录下来，否则调度器分不清该怎么处理。
         ⚠️ 只读 agent.is_busy，不改任何 Agent / Task / Contract 状态。
 
-        TODO(W3): 换成加权评分（两阶段：规则预筛 → 加权打分）。
-                 ⚠️ 三个已知陷阱：
-                 1. 不要让「历史表现」在 capability 和 confidence 里重复计算
-                 2. 成本归一化别用 1/(1+cost/1000)，差距太小等于没有权重
-                 3. 平分时必须有确定的 tie-break。现在 capability 全是 0.5，
-                    胜负只靠「精确匹配优先于通配 `'*'`」这一条兜底；
-                    W3 实现加权评分后，这条优先规则仍然要保留。
-                 ⚠️ capability 必须复用 _capability_gap 的判定，不要另写一套匹配规则。
+        ⚠️ capability 由仲裁方自己算（见 _capability），不采信 Bid 里的自报值：
+           投标方自报等于让运动员当裁判，而通配折扣、工具覆盖度这类修正
+           只有能看到全部 Agent 的仲裁方加得上。Bid 仍保留自报值供复盘对照。
         '''
         capable: list[BaseAgent] = []
         rejections: list[BidRejection] = []
@@ -106,12 +115,25 @@ class Auctioneer:
             )
 
         by_id = {agent.agent_id: agent for agent in agents}
-        winner = max(
+        scores = self._rank(bids, by_id, contract)
+        self._scores.setdefault(contract.contract_id, {}).update(scores)
+
+        # 排序键：分数 → 精确匹配 → agent_id。第三项不是装饰：两个完全相同的
+        # 精确匹配 Agent 同分时，只靠前两项胜负会取决于 agents 列表顺序。
+        winner = min(
             bids,
-            key=lambda b: (b.capability, _is_exact_match(by_id.get(b.agent_id), contract)),
+            key=lambda b: (
+                -scores[b.agent_id],
+                not _is_exact_match(by_id.get(b.agent_id), contract),
+                b.agent_id,
+            ),
         )
         return AuctionResult(
-            contract_id=contract.contract_id, winner=winner, bids=bids, rejections=rejections
+            contract_id=contract.contract_id,
+            winner=winner,
+            winner_score=scores[winner.agent_id],
+            bids=bids,
+            rejections=rejections,
         )
 
     # ──────────────────────────────────────────
@@ -127,6 +149,70 @@ class Auctioneer:
         if missing:
             return NoBidReason.TOOLS_MISSING, f'缺 required_tools: {missing}'
         return None, ''
+
+    # ──────────────────────────────────────────
+    # 阶段 2：加权评分（仍然零 LLM，ADR-11）
+    # ──────────────────────────────────────────
+    @classmethod
+    def _capability(cls, agent: BaseAgent, contract: Contract) -> float:
+        '''能力匹配度 [0,1]：类型匹配 0.6 + 工具覆盖 0.4，通配再整体 ×0.85。
+
+        复用 _capability_gap 判「能不能接」，不另写一套匹配规则：两份规则
+        一旦漂移，就会出现「预筛放行、打分给 0」这种自相矛盾。
+        '''
+        reason, _ = cls._capability_gap(agent, contract)
+        if reason is not None:
+            return 0.0
+
+        required = contract.constraints.required_tools or []
+        covered = sum(1 for tool in required if tool in (agent.tools or []))
+        tool_score = covered / len(required) if required else 1.0
+
+        # ⚠️ 走到这里说明 required_tools 已全覆盖（阶段 1 的 b 项是硬门槛），
+        #    所以 tool_score 目前恒为 1.0，工具项实际不产生区分度。
+        #    保留这 0.4 是因为 §5.2 规定了它，且一旦预筛放宽（W5 放宽资源 / 部分覆盖）
+        #    它就要立刻生效；删掉会让届时的能力分与文档不一致。
+        capability = W_TYPE_MATCH * 1.0 + W_TOOL_COVERAGE * tool_score
+
+        types = agent.task_types or []
+        if '*' in types and contract.task_type not in types:
+            capability *= WILDCARD_DISCOUNT
+        return capability
+
+    @staticmethod
+    def _cost_eff(bid: Bid, contract: Contract) -> float:
+        '''成本效率 [0,1]，越便宜越接近 1。
+
+        用 log1p 归一化而不是 1/(1+cost/1000)：后者在 1k~5k token 的常见区间里
+        差异不到 0.1，成本权重等于没有（§5.2 失效模式）。
+        '''
+        budget = max(1, contract.constraints.max_tokens)      # 防 log1p(0) 除零
+        cost = max(0, bid.estimated_cost)
+        return 1.0 - min(1.0, math.log1p(cost) / math.log1p(budget))
+
+    def _weighted_score(self, bid: Bid, contract: Contract, capability: float) -> float:
+        '''三维加权求分，结果钳在 [0,1]。
+
+        历史成功率只允许出现在 confidence 一处（capability 是纯静态匹配），
+        否则老 Agent 会被两处历史重复抬高（§5.2 失效模式）。
+        '''
+        total = (
+            self.w_capability * capability
+            + self.w_cost * self._cost_eff(bid, contract)
+            + self.w_confidence * bid.confidence
+        )
+        return max(0.0, min(1.0, total))
+
+    def _rank(
+        self, bids: list[Bid], by_id: dict[str, BaseAgent], contract: Contract
+    ) -> dict[str, float]:
+        '''每个 Bid 的仲裁方加权分：capability 现算，不读 Bid 里的自报值。'''
+        return {
+            bid.agent_id: self._weighted_score(
+                bid, contract, self._capability(by_id[bid.agent_id], contract)
+            )
+            for bid in bids
+        }
 
     @staticmethod
     def _no_bid_reason(
@@ -161,12 +247,13 @@ class Auctioneer:
         return []        # ALL_BUSY：等就行；NO_MATCH / TOOLS_MISSING：放宽救不了
 
     def score(self, bid: Bid, contract: Contract) -> float:
-        '''阶段 2 的加权评分。
+        '''阶段 2 的加权分：0.5·capability + 0.2·cost_eff + 0.3·confidence（§5.2）。
 
-        TODO(W3): 实现 §5.2 的评分函数
-                  score = 0.5·capability + 0.2·cost_eff + 0.3·confidence
+        ⚠️ 这里的 capability 取自 Bid 的自报值，只用于对外查询与单点验证；
+           auction() 内部走 _rank → _weighted_score(_capability(...))，口径以仲裁方算的为准。
+           两者刻意不合并：合并就得给 score() 加第三个参数，而 §6 的签名是冻结的。
         '''
-        raise NotImplementedError('W3 实现')
+        return self._weighted_score(bid, contract, bid.capability)
 
     def history(self, contract_id: str) -> list[Bid]:
         '''某次契约收到的全部出价，跨重试轮次累计（用于复盘与调试）。
