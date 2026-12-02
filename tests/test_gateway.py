@@ -1,4 +1,4 @@
-"""LLMGateway 基础能力的测试（R5）：配置、重试、超时、统计。
+"""LLMGateway.complete 的重试 / 快速失败 / 缓存 / 回放 / 预算测试（R5）。
 
 用假客户端替代真实 SDK，全程不发网络请求。
 """
@@ -23,23 +23,40 @@ class _Usage:
         self.total_tokens = total
 
 
+class _Function:
+    def __init__(self, name: str, arguments: str) -> None:
+        self.name = name
+        self.arguments = arguments
+
+
+class _ToolCall:
+    def __init__(self, call_id: str, name: str, arguments: str) -> None:
+        self.id = call_id
+        self.type = "function"
+        self.function = _Function(name, arguments)
+
+
 class _Message:
-    def __init__(self, content: str | None) -> None:
+    def __init__(self, content: str | None, tool_calls=None) -> None:
         self.content = content
+        self.tool_calls = tool_calls
 
 
 class _Choice:
-    def __init__(self, content: str | None) -> None:
-        self.message = _Message(content)
+    def __init__(self, content: str | None, tool_calls=None, finish_reason: str = "stop") -> None:
+        self.message = _Message(content, tool_calls)
+        self.finish_reason = finish_reason
 
 
 class _Response:
     def __init__(
         self,
         content: str | None,
+        tool_calls=None,
+        finish_reason: str = "stop",
         usage: tuple[int, int, int] | None = (10, 5, 15),
     ) -> None:
-        self.choices = [_Choice(content)]
+        self.choices = [_Choice(content, tool_calls, finish_reason)]
         self.usage = _Usage(*usage) if usage is not None else None
         self.model = "fake"
 
@@ -106,6 +123,55 @@ def test_retry_exhausted_raises():
     assert len(client.completions.calls) == 2
 
 
+def test_same_prompt_hits_cache():
+    client = FakeClient([_Response("cached")])
+    gw = make_gateway(client)
+    assert gw.complete("same") == "cached"
+    assert gw.complete("same") == "cached"
+    assert len(client.completions.calls) == 1
+
+
+def test_record_then_replay_without_network(tmp_path):
+    record = tmp_path / "rec.jsonl"
+    gw1 = make_gateway(FakeClient([_Response("recorded")]), record_path=record)
+    assert gw1.complete("p") == "recorded"
+    assert record.exists()
+
+    client2 = FakeClient([])
+    gw2 = make_gateway(client2, replay_path=record)
+    assert gw2.complete("p") == "recorded"
+    assert len(client2.completions.calls) == 0
+
+
+def test_replay_miss_raises(tmp_path):
+    gw = make_gateway(FakeClient([]), replay_path=tmp_path / "missing.jsonl")
+    with pytest.raises(LLMError):
+        gw.complete("p")
+
+
+def test_budget_exceeded():
+    client = FakeClient([_Response("a"), _Response("b")])
+    gw = make_gateway(client, budget_tokens=1)
+    assert gw.complete("1") == "a"
+    with pytest.raises(LLMError):
+        gw.complete("2")
+    assert len(client.completions.calls) == 1
+
+
+def test_usage_attribution_by_module():
+    gw = make_gateway(FakeClient([_Response("a", usage=(1, 2, 3))]), module="planner")
+    gw.complete("x")
+    assert gw.usage_by_module["planner"]["total_tokens"] == 3
+
+
+def test_unknown_usage_is_counted_not_zero():
+    gw = make_gateway(FakeClient([_Response("a", usage=None)]))
+    gw.complete("x")
+    bucket = gw.usage_by_module["default"]
+    assert bucket["unknown_usage"] == 1
+    assert bucket["total_tokens"] == 0
+
+
 def test_type_error_is_not_retried():
     client = FakeClient([TypeError("programming bug"), _Response("ok")])
     gw = make_gateway(client)
@@ -127,20 +193,6 @@ def test_timeout_can_be_overridden_by_opts():
     gw = make_gateway(client)
     gw.complete("x", timeout=1.5)
     assert client.completions.calls[0]["timeout"] == 1.5
-
-
-def test_unknown_usage_is_counted_not_zero():
-    gw = make_gateway(FakeClient([_Response("a", usage=None)]))
-    gw.complete("x")
-    bucket = gw.usage_by_module["default"]
-    assert bucket["unknown_usage"] == 1
-    assert bucket["total_tokens"] == 0
-
-
-def test_usage_attribution_by_module():
-    gw = make_gateway(FakeClient([_Response("a", usage=(1, 2, 3))]), module="planner")
-    gw.complete("x")
-    assert gw.usage_by_module["planner"]["total_tokens"] == 3
 
 
 def test_load_dotenv_reads_key_base_url_and_model(tmp_path, monkeypatch):
@@ -170,3 +222,83 @@ def test_load_dotenv_does_not_override_existing_env(tmp_path, monkeypatch):
     gw = LLMGateway()
 
     assert gw.api_key == "from-env"
+
+
+# ──────────────────────────────────────────────
+# chat：LLMResponse / ToolCall
+# ──────────────────────────────────────────────
+def test_chat_parses_tool_calls():
+    calls = [_ToolCall("call_1", "file_read", '{"path": "a.txt"}')]
+    gw = make_gateway(FakeClient([_Response(None, calls, "tool_calls")]))
+
+    response = gw.chat([{"role": "user", "content": "x"}], tools=[{"type": "function"}])
+
+    assert response.content == ""
+    assert len(response.tool_calls) == 1
+    call = response.tool_calls[0]
+    assert call.id == "call_1"
+    assert call.name == "file_read"
+    assert call.args == {"path": "a.txt"}
+    assert call.args_error is None
+    assert response.finish_reason == "tool_calls"
+    assert response.raw_message["tool_calls"][0]["id"] == "call_1"
+    assert response.cached is False
+    assert response.latency_ms >= 0
+
+
+def test_chat_invalid_args_json_sets_error():
+    calls = [_ToolCall("call_1", "file_read", "{not-json")]
+    gw = make_gateway(FakeClient([_Response(None, calls)]))
+
+    response = gw.chat([{"role": "user", "content": "x"}])
+
+    call = response.tool_calls[0]
+    assert call.args == {}
+    assert call.args_error is not None
+    assert "JSON" in call.args_error
+
+
+def test_chat_no_tool_calls_returns_content():
+    gw = make_gateway(FakeClient([_Response("done")]))
+
+    response = gw.chat([{"role": "user", "content": "x"}])
+
+    assert response.content == "done"
+    assert response.tool_calls == []
+    assert response.finish_reason == "stop"
+
+
+def test_chat_cache_hit_marks_cached_and_skips_second_request():
+    client = FakeClient([_Response("hi")])
+    gw = make_gateway(client)
+
+    first = gw.chat([{"role": "user", "content": "x"}])
+    second = gw.chat([{"role": "user", "content": "x"}])
+
+    assert first.cached is False
+    assert second.cached is True
+    assert second.latency_ms == 0
+    assert len(client.completions.calls) == 1
+
+
+def test_chat_record_then_replay(tmp_path):
+    record = tmp_path / "chat.jsonl"
+    calls = [_ToolCall("call_1", "file_read", '{"path": "a.txt"}')]
+    gw1 = make_gateway(FakeClient([_Response(None, calls, "tool_calls")]), record_path=record)
+    first = gw1.chat([{"role": "user", "content": "x"}])
+    assert record.exists()
+
+    client2 = FakeClient([])
+    gw2 = make_gateway(client2, replay_path=record)
+    second = gw2.chat([{"role": "user", "content": "x"}])
+
+    assert second.cached is True
+    assert second.tool_calls[0].name == first.tool_calls[0].name
+    assert second.tool_calls[0].args == {"path": "a.txt"}
+    assert len(client2.completions.calls) == 0
+
+
+def test_chat_usage_attribution_by_module():
+    gw = make_gateway(FakeClient([_Response("a", usage=(2, 3, 5))]), module="agent")
+    gw.chat([{"role": "user", "content": "x"}])
+    assert gw.usage_by_module["agent"]["total_tokens"] == 5
