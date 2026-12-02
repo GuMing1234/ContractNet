@@ -15,7 +15,7 @@ class StateStore:
     '''先用内存字典，W7 再换 SQLite（可选加 Redis 做热缓存）。'''
 
     def __init__(self) -> None:
-        self._artifacts: dict = {}
+        self._artifacts: dict[str, Artifact] = {}
         self._events: list[Event] = []
 
     def save_artifact(self, artifact: Artifact) -> str:
