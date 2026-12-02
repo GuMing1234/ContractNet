@@ -2161,13 +2161,13 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
 | QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
 | ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
-| ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `ToolResult` 已补标注 |
+| ToolSandbox | `tools/sandbox.py` | 可用 | 工具分发、路径越界/符号链接、超时、输出截断、写入上限已实现；权限仍由 Agent 侧过滤 |
 | LLMGateway | `llm/gateway.py` | 骨架 | `complete` 已实现（配置/重试/超时/统计）；`chat` 与缓存/回放/预算待后续 PR |
 | StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
 | Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
 | AgentMemory | `memory/agent_memory.py` | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7 |
 | EventBus | `core/event_bus.py` | 可用 | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期 |
-| BuiltinTools | `tools/builtins.py` | 未创建 | W3，Agent 执行依赖 |
+| BuiltinTools | `tools/builtins.py` | 可用 | `file_read` / `file_write` / `list_dir` / `code_run` / `test_run` 已实现；输出按上限限流读取 |
 | EvalFramework | `eval/` | 空壳 | 目录与 `__init__.py` 已存在，无实现；W8 |
 
 > 状态含义：**可用** = 已能承担实际职责；**骨架** = 接口齐备、内部为占位实现；**空壳** = 仅有目录或空文件；**未创建** = 文件尚不存在。

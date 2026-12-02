@@ -1,0 +1,136 @@
+"""ToolSandbox 的权限、路径、截断与工具分发测试（R5）。
+
+工具本身的功能在 test_builtins.py；这里只测沙箱这一层的防护与组装。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from contractnet.core.types import SandboxLimits
+from contractnet.tools import builtins as builtin_tools
+from contractnet.tools.sandbox import ToolSandbox
+
+
+def make(tmp_path: Path, **limits) -> ToolSandbox:
+    return ToolSandbox(workspace=str(tmp_path), limits=SandboxLimits(**limits))
+
+
+def test_file_read_truncates_by_bytes(tmp_path):
+    (tmp_path / "big.txt").write_text("abcdef", encoding="utf-8")
+    sb = make(tmp_path, max_file_read_bytes=3, max_output_chars=100)
+
+    result = sb.execute("file_read", {"path": "big.txt"})
+
+    assert result.success is True
+    assert result.truncated is True
+    assert result.content.startswith("abc")
+    assert result.content.endswith("...[truncated]")
+    assert len(result.content) <= 100
+
+
+def test_output_chars_truncation(tmp_path):
+    sb = make(tmp_path, max_output_chars=40)
+
+    result = sb.execute("code_run", {"code": "print('x' * 100000)", "language": "python"})
+
+    assert result.success is True
+    assert result.truncated is True
+    assert result.content.endswith("...[truncated]")
+    assert len(result.content) <= 40
+
+
+def test_file_write_over_limit_does_not_write(tmp_path):
+    sb = make(tmp_path, max_file_write_bytes=5)
+
+    result = sb.execute("file_write", {"path": "a.txt", "content": "123456"})
+
+    assert result.success is False
+    assert result.error == "file_too_large"
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_path_traversal_rejected(tmp_path):
+    sb = make(tmp_path)
+    result = sb.execute("file_read", {"path": "../etc/passwd"})
+    assert result.success is False
+    assert result.error == "path_out_of_bounds"
+    assert result.content == "Error: 路径越界"
+
+
+def test_symlink_outside_rejected(tmp_path):
+    outside = tmp_path.parent / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"环境不支持创建符号链接: {exc}")
+
+    sb = make(tmp_path)
+    result = sb.execute("file_read", {"path": "link.txt"})
+
+    assert result.success is False
+    assert result.error == "path_out_of_bounds"
+
+
+def test_unknown_tool(tmp_path):
+    sb = make(tmp_path)
+    result = sb.execute("nope", {})
+    assert result.success is False
+    assert result.error == "unknown_tool"
+    assert "未知工具" in result.content
+
+
+def test_code_run_nonzero_exit(tmp_path):
+    sb = make(tmp_path)
+    result = sb.execute("code_run", {"code": "import sys; sys.exit(2)", "language": "python"})
+
+    assert result.success is False
+    assert result.error == "non_zero_exit"
+    assert result.exit_code == 2
+    assert result.content.startswith("Error: 非零退出 2")
+
+
+def test_list_dir_depth_truncation(tmp_path):
+    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "c" / "f.txt").write_text("x", encoding="utf-8")
+
+    depth1 = make(tmp_path, list_max_depth=1).execute("list_dir", {"path": "."})
+    assert "a/" in depth1.content
+    assert "a/b/" not in depth1.content
+    assert depth1.truncated is True
+
+    depth2 = make(tmp_path, list_max_depth=2).execute("list_dir", {"path": "."})
+    assert "a/" in depth2.content
+    assert "a/b/" in depth2.content
+    assert "a/b/c/" not in depth2.content
+    assert depth2.truncated is True
+
+    depth3 = make(tmp_path, list_max_depth=3).execute("list_dir", {"path": "."})
+    assert "a/b/c/" in depth3.content
+    assert "a/b/c/f.txt" not in depth3.content
+    assert depth3.truncated is True
+
+    depth4 = make(tmp_path, list_max_depth=4).execute("list_dir", {"path": "."})
+    assert "a/b/c/f.txt" in depth4.content
+    assert depth4.truncated is False
+
+
+def test_test_run_rejects_outside_target(tmp_path):
+    outside = tmp_path.parent / "test_outside.py"
+    outside.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+
+    result = make(tmp_path).execute("test_run", {"target": str(outside)})
+
+    assert result.success is False
+    assert result.error == "path_out_of_bounds"
+
+
+def test_test_run_rejects_option_target(tmp_path):
+    result = make(tmp_path).execute("test_run", {"target": "-p no:cacheprovider"})
+
+    assert result.success is False
+    assert result.error == "invalid_args"
