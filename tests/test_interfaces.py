@@ -40,7 +40,7 @@ MODULES: dict[str, tuple[str, str | None]] = {
 }
 
 # 已知未创建的模块白名单：创建后必须从集合移除，否则这里会红。
-EXPECTED_UNCREATED = {'BuiltinTools', 'EvalFramework'}
+EXPECTED_UNCREATED = {'EvalFramework'}
 
 
 def _parse_chapter6() -> dict[str, list[str]]:
