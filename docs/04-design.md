@@ -1527,9 +1527,9 @@ CREATE TABLE events (
 
 ### 测试点
 
-- [ ] 存取往返不丢字段
-- [ ] 重启后能读到历史
-- [ ] 能按 trace_id 拉出完整事件序列
+- [x] 存取往返不丢字段
+- [ ] 重启后能读到历史（W7 SQLite；当前内存实现不适用）
+- [x] 能按 trace_id 拉出完整事件序列
 
 ---
 
@@ -2163,7 +2163,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
 | ToolSandbox | `tools/sandbox.py` | 可用 | 工具分发、路径越界/符号链接、超时、输出截断、写入上限已实现；权限仍由 Agent 侧过滤 |
 | LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补 |
-| StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
+| StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；存取 / 事件过滤测试见 `tests/test_store.py`；生产路径暂无事件写入方（W4） |
 | Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
 | AgentMemory | `memory/agent_memory.py` | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7 |
 | EventBus | `core/event_bus.py` | 可用 | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期 |

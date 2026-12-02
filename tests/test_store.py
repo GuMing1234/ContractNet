@@ -1,0 +1,145 @@
+'''StateStore 单测（§5.9）。
+
+覆盖：
+- 成果物存取往返不丢字段（含 provenance / quality=None）
+- 同一 artifact_id 覆盖写入
+- all_artifacts 返回快照列表
+- 事件按写入顺序返回、按 trace_id 过滤
+'''
+
+from __future__ import annotations
+
+from contractnet.core.types import Artifact, Event, EventType, Provenance
+from contractnet.memory.store import StateStore
+
+
+def make_artifact(**overrides) -> Artifact:
+    data = {
+        'task_id': 'task_1',
+        'content': 'print(1)',
+        'artifact_type': 'code',
+        'file_path': 'src/x.py',
+        'quality': 0.87,
+        'provenance': Provenance(
+            produced_by='ctr_1',
+            agent_id='agent_a',
+            consumed_by=['ctr_2'],
+            parent_artifact_ids=['art_parent'],
+            version=2,
+        ),
+    }
+    data.update(overrides)
+    return Artifact(**data)
+
+
+def test_save_artifact_returns_id():
+    store = StateStore()
+    artifact = make_artifact()
+
+    assert store.save_artifact(artifact) == artifact.artifact_id
+
+
+def test_artifact_roundtrip_preserves_all_fields():
+    store = StateStore()
+    artifact = make_artifact()
+    store.save_artifact(artifact)
+
+    got = store.get_artifact(artifact.artifact_id)
+
+    assert got is not None
+    assert got.model_dump() == artifact.model_dump()
+
+
+def test_artifact_roundtrip_preserves_none_fields():
+    store = StateStore()
+    artifact = make_artifact(quality=None, file_path=None, provenance=None)
+    store.save_artifact(artifact)
+
+    got = store.get_artifact(artifact.artifact_id)
+
+    assert got is not None
+    assert got.quality is None
+    assert got.file_path is None
+    assert got.provenance is None
+
+
+def test_get_missing_artifact_returns_none():
+    assert StateStore().get_artifact('art_missing') is None
+
+
+def test_save_artifact_overwrites_same_id():
+    store = StateStore()
+    first = make_artifact(artifact_id='art_fixed', content='v1')
+    second = make_artifact(artifact_id='art_fixed', content='v2')
+
+    store.save_artifact(first)
+    store.save_artifact(second)
+
+    got = store.get_artifact('art_fixed')
+    assert got is not None
+    assert got.content == 'v2'
+    assert len(store.all_artifacts()) == 1
+
+
+def test_all_artifacts_returns_snapshot_list():
+    store = StateStore()
+    store.save_artifact(make_artifact(artifact_id='art_1'))
+    store.save_artifact(make_artifact(artifact_id='art_2'))
+
+    snapshot = store.all_artifacts()
+    assert {artifact.artifact_id for artifact in snapshot} == {'art_1', 'art_2'}
+
+    # 修改返回的 list 不能影响 store 内部
+    snapshot.clear()
+    assert len(store.all_artifacts()) == 2
+
+
+def test_events_keep_insertion_order():
+    store = StateStore()
+    events = [
+        Event(trace_id='trace_a', event_type=EventType.TASK_CREATED),
+        Event(trace_id='trace_b', event_type=EventType.BID_RECEIVED),
+        Event(trace_id='trace_a', event_type=EventType.TASK_AWARDED),
+    ]
+    for event in events:
+        store.log_event(event)
+
+    got = store.events()
+    assert [event.event_id for event in got] == [event.event_id for event in events]
+
+    # 修改返回的 list 不能影响 store 内部
+    got.clear()
+    assert len(store.events()) == 3
+
+
+def test_events_filter_by_trace_id():
+    store = StateStore()
+    a1 = Event(trace_id='trace_a', event_type=EventType.TASK_CREATED)
+    b1 = Event(trace_id='trace_b', event_type=EventType.BID_RECEIVED)
+    a2 = Event(trace_id='trace_a', event_type=EventType.TASK_AWARDED)
+    for event in (a1, b1, a2):
+        store.log_event(event)
+
+    assert [event.event_id for event in store.events('trace_a')] == [
+        a1.event_id,
+        a2.event_id,
+    ]
+    assert [event.event_id for event in store.events('trace_b')] == [b1.event_id]
+    assert store.events('trace_missing') == []
+
+
+def test_event_payload_and_task_id_roundtrip():
+    store = StateStore()
+    event = Event(
+        trace_id='trace_a',
+        task_id=None,
+        event_type=EventType.CONFLICT_DETECTED,
+        payload={'conflict_type': 'file_write', 'paths': ['a.py']},
+    )
+    store.log_event(event)
+
+    got = store.events('trace_a')
+
+    assert len(got) == 1
+    assert got[0].task_id is None
+    assert got[0].payload == {'conflict_type': 'file_write', 'paths': ['a.py']}
