@@ -2162,7 +2162,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
 | ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
 | ToolSandbox | `tools/sandbox.py` | 骨架 | 未实现任何工具（W6）；`__init__` 缺 `limits`；返回 `ToolResult` 已补标注 |
-| LLMGateway | `llm/gateway.py` | 骨架 | `complete` / `chat` 均抛 `NotImplementedError`（W3）；返回标注已补 |
+| LLMGateway | `llm/gateway.py` | 骨架 | `complete` 已实现（配置/重试/超时/统计）；`chat` 与缓存/回放/预算待后续 PR |
 | StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；生产路径暂无事件写入方（W4） |
 | Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
 | AgentMemory | `memory/agent_memory.py` | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7 |
