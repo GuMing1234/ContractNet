@@ -176,11 +176,21 @@ def _contract() -> Contract:
     return Contract(task_id='task_x', description='做点什么')
 
 
-def test_auctioneer_score_raises():
+def test_auctioneer_score_returns_weighted_value():
+    '''W3 起 score 不再是骨架：返回 [0,1] 的加权分（§5.2）。
+
+    口径说明：score() 采信 Bid 里的自报 capability（对外参考值），
+    auction() 内部另用仲裁方现算的 capability；这里只验证公开方法可用且落在值域内。
+    '''
     from contractnet.core.auctioneer import Auctioneer
 
-    with pytest.raises(NotImplementedError):
-        Auctioneer().score(Bid(contract_id='ctr_x', agent_id='a'), _contract())
+    bid = Bid(
+        contract_id='ctr_x', agent_id='a', capability=1.0, estimated_cost=0, confidence=1.0
+    )
+    got = Auctioneer().score(bid, _contract())
+
+    assert 0.0 <= got <= 1.0
+    assert got == pytest.approx(1.0)
 
 
 def test_auctioneer_history_accumulates_across_rounds():

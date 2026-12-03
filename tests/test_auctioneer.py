@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
-from contractnet.core.types import Contract, ContractConstraints, NoBidReason
+from contractnet.core.types import Bid, Contract, ContractConstraints, NoBidReason
 
 
 def make_contract(task_type: str = 'code', required_tools: list[str] | None = None) -> Contract:
@@ -138,3 +140,128 @@ def test_no_agents_registered_is_no_match():
 
     assert res.winner is None
     assert res.reason is NoBidReason.NO_MATCH
+
+
+# ──────────────────────────────────────────────
+# 阶段 2：能力分（§5.2）
+# ──────────────────────────────────────────────
+class _BidAgent(BaseAgent):
+    '''按给定参数出价的 Agent。
+
+    存在的理由：R4 的 bid() 目前还报固定 0.5 / 1000 / 0.5，评分逻辑不能靠它来测——
+    否则测的是 R4 的实现，不是仲裁方的评分口径。
+    '''
+
+    def __init__(
+        self,
+        agent_id: str,
+        task_types: list[str],
+        tools: list[str] | None = None,
+        capability: float = 0.5,
+        cost: int = 1000,
+        confidence: float = 0.5,
+    ) -> None:
+        super().__init__(agent_id, agent_id, task_types, tools)
+        self._reported_capability = capability
+        self._cost = cost
+        self._confidence = confidence
+
+    def bid(self, contract: Contract) -> Bid:
+        return Bid(
+            contract_id=contract.contract_id,
+            agent_id=self.agent_id,
+            capability=self._reported_capability,
+            estimated_cost=self._cost,
+            confidence=self._confidence,
+        )
+
+
+def test_capability_full_for_exact_match_with_tools_covered():
+    agent = BaseAgent('a1', 'Coder', ['code'], tools=['code_run'])
+
+    assert Auctioneer._capability(agent, make_contract('code', ['code_run'])) == pytest.approx(1.0)
+
+
+def test_capability_discounts_wildcard_overall_not_only_type_term():
+    '''0.85 折的是整体：只折类型项的话，工具齐全的通配会反超精确匹配者。'''
+    wildcard = BaseAgent('a1', 'General', ['*'], tools=['code_run'])
+
+    assert Auctioneer._capability(wildcard, make_contract('code', ['code_run'])) == pytest.approx(
+        0.85
+    )
+
+
+def test_capability_zero_when_tools_missing_because_prefilter_vetoes():
+    '''阶段 1 的 required_tools 是硬门槛：缺一个就出不了价，能力分只能是 0。
+
+    这条同时记录了 §5.2 的一处口径重叠：工具覆盖度既在阶段 1 当门槛、又在阶段 2 当
+    0.4 权重的打分项，所以只要预筛还在，工具项恒为 1.0、实际不产生区分度。
+    '''
+    half = BaseAgent('a1', 'Coder', ['code'], tools=['file_write'])
+
+    got = Auctioneer._capability(half, make_contract('code', ['file_write', 'code_run']))
+    assert got == 0.0, '缺工具应该被预筛拦下，而不是打 0.8 分放进来'
+
+
+def test_capability_zero_when_type_not_covered():
+    agent = BaseAgent('a1', 'Doc', ['doc'])
+
+    assert Auctioneer._capability(agent, make_contract('code')) == 0.0
+
+
+# ──────────────────────────────────────────────
+# 阶段 2：加权分与授标
+# ──────────────────────────────────────────────
+def test_wildcard_agent_losing_even_if_it_reports_full_capability():
+    '''自报值不参与打分：铁证是通配 Agent 报 1.0 依然输给只报 0.1 的精确匹配者。'''
+    coder = _BidAgent('agent_coder', ['code'], capability=0.1)
+    general = _BidAgent('agent_general', ['*'], capability=1.0)
+
+    res = Auctioneer().auction(make_contract('code'), [general, coder])
+
+    assert res.winner is not None
+    assert res.winner.agent_id == 'agent_coder'
+    assert res.winner_score is not None
+
+
+def test_bid_keeps_self_reported_capability_for_review():
+    '''Bid 是 Agent 的原始出价证据，不做改写；仲裁分另存。'''
+    agent = _BidAgent('a1', ['code'], capability=0.42)
+    auctioneer = Auctioneer()
+    contract = make_contract('code')
+
+    res = auctioneer.auction(contract, [agent])
+
+    assert res.bids[0].capability == pytest.approx(0.42), '自报值被改写了，复盘就没法比对'
+    assert res.winner_score > 0.42, '仲裁方的分应当高于这条自报值'
+    assert auctioneer._scores[contract.contract_id]['a1'] == pytest.approx(res.winner_score)
+
+
+def test_cheaper_bid_wins_when_capability_ties():
+    '''成本项要真的起作用：能力相同、成本差一个数量级时，便宜的那个赢。'''
+    cheap = _BidAgent('a_cheap', ['code'], cost=100)
+    pricy = _BidAgent('a_pricy', ['code'], cost=4000)
+
+    res = Auctioneer().auction(make_contract('code'), [pricy, cheap])
+
+    assert res.winner is not None
+    assert res.winner.agent_id == 'a_cheap'
+
+
+def test_full_tie_is_broken_deterministically_by_agent_id():
+    '''两个完全同分的 Agent：胜负不能取决于 agents 列表顺序。'''
+    one = _BidAgent('agent_b', ['code'])
+    two = _BidAgent('agent_a', ['code'])
+
+    for ordering in ([one, two], [two, one]):
+        res = Auctioneer().auction(make_contract('code'), ordering)
+        assert res.winner is not None
+        assert res.winner.agent_id == 'agent_a', '同分时应按 agent_id 稳定取最小者'
+
+
+def test_declined_diagnosis_survives_weighted_path():
+    '''加了评分后，无人竞标的分支不能退化成"有中标者"。'''
+    res = Auctioneer().auction(make_contract('code'), [SilentAgent('a1', 'Coder', ['code'])])
+
+    assert res.winner is None
+    assert res.winner_score is None, '没评分时必须是 None，不能拿 0 冒充（ADR-04）'
