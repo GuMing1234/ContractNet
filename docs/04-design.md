@@ -1475,6 +1475,7 @@ class LLMGateway:
 - `cached=True`：保留原始 usage；成本统计按 `cached` 过滤，避免缓存命中被重复计费；同样保存 `raw_message`。
 - `finish_reason='length'`：输出被截断，消费方不得当作完整最终回答。
 - `ToolCall.args`：属于 §6 公约第 1 条允许的 `args` 协议边界例外。
+- OpenCode Go：`base_url` 含 `opencode.ai` 时，网关自动注入 `x-opencode-session`；值优先取 `CONTRACTNET_SESSION_ID`，未配置则使用 `contractnet-default`。显式配置 `CONTRACTNET_SESSION_ID` 时，非 OpenCode 地址也会注入；调用方 `extra_headers` 可覆盖。
 
 **生产/消费**：由 `LLMGateway.chat()` 生产，`BaseAgent.execute()` 的 ReAct 循环消费（`tool_calls` 驱动循环、`content` 收尾、`raw_message` 回填）；`llm_call` span 由 Agent 发起，Tracer 只消费 `model` / usage / `latency_ms` / `cached` 做归因，LLMGateway 自己不发 span。`complete()` 仍返回 `str`，不涉及 `LLMResponse`。
 
@@ -2283,6 +2284,7 @@ print('ok')
 | Base URL | `CONTRACTNET_BASE_URL` | DeepSeek | OpenAI 兼容 |
 | 执行模型 | `CONTRACTNET_MODEL` | `deepseek-chat` | — |
 | 裁判模型 | `CONTRACTNET_JUDGE_MODEL` | 同执行模型 | **强烈建议不同** |
+| OpenCode 会话 | `CONTRACTNET_SESSION_ID` | `contractnet-default` | `opencode.ai` 自动注入；显式配置时其他地址也注入 |
 | 最大并发 | `CONTRACTNET_MAX_CONCURRENT` | 4 | — |
 | 每任务 token 上限 | `CONTRACTNET_MAX_TOKENS` | 5000 | — |
 | 全局步数上限 | `CONTRACTNET_MAX_ROUNDS` | 200 | — |

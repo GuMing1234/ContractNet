@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_SESSION_ID = "contractnet-default"
 _RETRYABLE_STATUS = {408, 409, 425, 429}
 _RETRYABLE_NAMES = {
     "APIConnectionError",
@@ -61,11 +62,15 @@ class LLMGateway:
         replay_path: str | Path | None = None,
         module: str = "default",
         timeout: float | None = 30.0,
+        session_id: str | None = None,
     ) -> None:
         load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
         self.api_key = api_key or os.environ.get("CONTRACTNET_API_KEY", "")
         self.base_url = base_url or os.environ.get("CONTRACTNET_BASE_URL", "")
         self.model = model or os.environ.get("CONTRACTNET_MODEL", "")
+        env_session_id = os.environ.get("CONTRACTNET_SESSION_ID", "")
+        self._session_explicit = bool(session_id or env_session_id)
+        self.session_id = session_id or env_session_id or _DEFAULT_SESSION_ID
         self._client = client
         self.max_retries = max(0, max_retries)
         self.base_delay = max(0.0, base_delay)
@@ -166,6 +171,11 @@ class LLMGateway:
             kwargs.setdefault("tools", tools)
         if self.timeout is not None:
             kwargs.setdefault("timeout", self.timeout)
+        if self._session_explicit or self._is_opencode():
+            headers = kwargs.get("extra_headers")
+            merged = dict(headers) if isinstance(headers, dict) else {}
+            merged.setdefault("x-opencode-session", self.session_id)
+            kwargs["extra_headers"] = merged
 
         last: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -184,6 +194,9 @@ class LLMGateway:
                 if delay:
                     time.sleep(delay)
         raise LLMError(f"重试 {self.max_retries} 次仍失败: {last}") from last
+
+    def _is_opencode(self) -> bool:
+        return "opencode.ai" in self.base_url.lower()
 
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:

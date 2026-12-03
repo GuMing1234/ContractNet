@@ -19,9 +19,16 @@ pip install -e ".[dev]"
 
 python -m pytest -q                    # 测试
 python -X utf8 examples/quickstart.py  # 最小示例（不调模型，零成本）
+
+# 零成本跑完整链路
+python -X utf8 -m contractnet.cli run --offline "写一个 hello world"
+
+# 接入真实 LLM（从项目根目录 .env 读取配置）
+python -X utf8 -m contractnet.cli run "写一个 hello world"
 ```
 
 > Windows 环境必须加 `-X utf8`，否则中文与符号字符会触发 `UnicodeEncodeError`。
+> `run` 会先打印「模式：真实 LLM / 降级假实现 / 离线假实现」，避免把假结果当成真成功。
 
 预期输出：4 个成果物，其中「Implement the core functionality」由 **Coder Agent** 执行。
 
