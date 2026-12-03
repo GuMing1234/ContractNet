@@ -21,9 +21,10 @@ from contractnet.tools.builtins import test_run as run_test_target
 
 def test_file_write_then_read_roundtrip(tmp_path):
     target = tmp_path / "a.txt"
-    msg = file_write(str(target), "hello\n世界")
-    assert msg == f"OK: 已写入 {len('hello\n世界'.encode('utf-8'))} 字节"
-    assert file_read(str(target)) == "hello\n世界"
+    payload = "hello\n世界"          # 含换行：用来验证写入/读取不把 \n 翻译成 \r\n
+    msg = file_write(str(target), payload)
+    assert msg == f"OK: 已写入 {len(payload.encode('utf-8'))} 字节"
+    assert file_read(str(target)) == payload
 
 
 def test_file_write_creates_parent_dirs(tmp_path):
