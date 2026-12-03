@@ -8,12 +8,22 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from abc import ABC
+from typing import TYPE_CHECKING
 
-from contractnet.core.types import Artifact, Bid, Contract
+from contractnet.core.types import Artifact, Bid, Contract, LLMResponse, ToolCall
+
+if TYPE_CHECKING:
+    from contractnet.llm.gateway import LLMGateway
+    from contractnet.memory.agent_memory import AgentMemory
+    from contractnet.tools.sandbox import ToolSandbox
+
+logger = logging.getLogger(__name__)
 
 
-class BaseAgent(ABC):
+class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆子类
     '''所有 Agent 的基类。
 
     子类必须实现 execute()。
@@ -24,12 +34,18 @@ class BaseAgent(ABC):
         agent_id: str,
         name: str,
         task_types: list[str],
+        llm: LLMGateway | None = None,
+        sandbox: ToolSandbox | None = None,
         tools: list[str] | None = None,
+        memory: AgentMemory | None = None,
     ) -> None:
         self._agent_id = agent_id
         self.name = name
-        self.task_types = task_types          # '*' 表示通配（兜底 Agent）
+        self.task_types = task_types  # '*' 表示通配（兜底 Agent）
         self.tools = tools or []
+        self.llm = llm
+        self.sandbox = sandbox
+        self.memory = memory
         self._busy = False
 
     @property
@@ -59,16 +75,119 @@ class BaseAgent(ABC):
 
     def execute(self, contract: Contract) -> Artifact:
         '''执行契约，产出成果物。
-
-        TODO(W3): 换成 ReAct 循环：
-            1. 把 contract.description + 输入成果物拼成 messages
-            2. 循环：调模型 → 如果它要调工具，就执行并回填结果
-            3. 没有工具调用 或 超过 max_steps 就退出
-            4. 把最后的回答包成 Artifact
-        现在的实现只为了让骨架能跑。
         '''
-        return Artifact(
-            task_id=contract.task_id,
-            content=f'[{self.name}] 干完了：{contract.description}',
-            artifact_type='text',
+        #保留假实行，保证quickstart不退化
+        if self.llm is None:
+            return Artifact(
+                task_id=contract.task_id,
+                content=f'[{self.name}] 干完了：{contract.description}',
+                artifact_type='text',
+            )
+
+        self._busy=True
+        try:
+            messages=self._build_messages(contract)
+            steps=0
+            last_content = ''
+
+            while steps<contract.deadline_steps:
+                resp=self.llm.chat(messages,tools=None)
+                last_content=resp.content
+
+                if not resp.tool_calls:
+                    break
+
+                messages.append(self._assistant_message(resp))
+
+                for call in resp.tool_calls:
+                    content = self._run_tool(call)
+                    messages.append(
+                        {
+                            'role': 'tool',
+                            'tool_call_id': call.id,
+                            'content': content,
+                        }
+                    )
+                steps +=1
+
+            return Artifact(
+                    task_id=contract.task_id,
+                    content=last_content,
+                    artifact_type='text',
+                    quality=None,
+                )
+        finally:
+            self._busy=False
+
+
+    #构造message
+    def _build_messages(self, contract: Contract) -> list[dict]:
+        system = (
+            f'你是 {self.name}（agent_id={self.agent_id}）。\n'
+            f'可接任务类型：{", ".join(self.task_types)}。\n'
+            f'可用工具：{", ".join(self.tools) or "无"}。\n'
+            '只输出最终结果，不要编造工具结果。'
         )
+        if self.memory is not None:
+            try:
+                reference = self.memory.reference(contract.task_type)
+            except Exception as exc:  # noqa: BLE001 - memory 失败不应中断执行
+                logger.warning('读取 AgentMemory 失败：%s', exc)
+            else:
+                if reference:
+                    system += f'\n历史经验：\n{reference}'
+
+        user = (
+            f'任务类型：{contract.task_type}\n'
+            f'任务描述：{contract.description}\n'
+            f'期望输出：{contract.output_spec.kind}\n'
+            f'约束：max_tokens={contract.constraints.max_tokens}, '
+            f'required_tools={contract.constraints.required_tools}, '
+            f'forbidden_tools={contract.constraints.forbidden_tools}\n'
+        )
+        if contract.input_artifacts:
+            user += f'输入成果物 ID：{contract.input_artifacts}\n'
+
+        return [
+            {'role': 'system', 'content': system},
+            {'role': 'user', 'content': user},
+        ]
+
+    @staticmethod
+    def _assistant_message(resp: LLMResponse) -> dict:
+        '''优先原样回填 raw_message；没有时按 OpenAI 格式重建。'''
+        if resp.raw_message is not None:
+            message = dict(resp.raw_message)
+            message.setdefault('role', 'assistant')
+            return message
+
+        message: dict = {'role': 'assistant', 'content': resp.content}
+        if resp.tool_calls:
+            message['tool_calls'] = [
+                {
+                    'id': call.id,
+                    'type': 'function',
+                    'function': {
+                        'name': call.name,
+                        'arguments': json.dumps(call.args, ensure_ascii=False),
+                    },
+                }
+                for call in resp.tool_calls
+            ]
+        return message
+
+    def _run_tool(self, call: ToolCall) -> str:
+        '''执行一次工具；任何失败都转成字符串，不抛给 ReAct 循环。'''
+        if call.args_error:
+            return f'Error: {call.args_error}'
+
+        if self.sandbox is None:
+            return 'Error: 沙箱未注入'
+
+        try:
+            result = self.sandbox.execute(call.name, call.args)
+        except Exception as exc:  # noqa: BLE001 - 工具异常要给模型看
+            logger.warning('工具 %s 执行异常：%s', call.name, exc)
+            return f'Error: {exc}'
+
+        return result.content

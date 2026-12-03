@@ -2157,7 +2157,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | Types | `core/types.py` | 可用 | 33 类；`ready_tasks` / `all_terminal` / `update_status` 已实现；`update_status` 按 `ALLOWED_TRANSITIONS` 校验（W3 新增）；`Task.status` 仍为公开字段，可直接赋值绕过（W4）；转移测试见 `tests/test_task_transitions.py` |
 | Planner | `core/planner.py` | 骨架 | 分解为写死模板（W3）；`replan` 未实现（W5） |
 | Auctioneer | `core/auctioneer.py` | 骨架 | `auction` 未用 `score` 加权；精确匹配之间仍按 agents 顺序，通配已由 `_is_exact_match` 优先（W3） |
-| Agent | `core/agent.py` | 骨架 | `bid` 返回固定值；`execute` 未走 ReAct（W3） |
+| Agent | `core/agent.py` | 最小实现可用 | `execute` 已实现无工具 ReAct：`raw_message` 原样回填、tool 消息带 `tool_call_id`、`args_error` 不进沙箱、工具异常转 `Error:` 回填、`finally` 释放 `is_busy`、`quality=None`；**`chat` 当前 `tools=None`，真实调用只走单轮问答，工具调用路径由单测覆盖，W6 接入**；`bid` 仍返回固定值（W3） |
 | Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
 | QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
 | ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
