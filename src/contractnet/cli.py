@@ -2,12 +2,14 @@
 
 用法：
     python -m contractnet.cli run "实现一个带 JWT 认证的 Todo API"
+    python -m contractnet.cli run --offline "实现一个带 JWT 认证的 Todo API"
     python -m contractnet.cli info
 '''
 
 from __future__ import annotations
 
 import logging
+import os
 
 import click
 
@@ -16,22 +18,63 @@ from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.planner import Planner
 from contractnet.core.quality_gate import QualityGate
+from contractnet.llm.gateway import LLMGateway
+from contractnet.memory.agent_memory import AgentMemory
+from contractnet.tools.sandbox import ToolSandbox
+
+logger = logging.getLogger(__name__)
+
+_AGENT_SPECS = [
+    (
+        'agent_coder', 'Coder', ['code', 'design'],
+        ['file_read', 'file_write', 'code_run', 'list_dir'],
+    ),
+    ('agent_tester', 'Tester', ['test'], ['file_read', 'code_run', 'test_run', 'list_dir']),
+    ('agent_doc', 'Doc', ['doc'], ['file_read', 'file_write', 'list_dir']),
+    ('agent_analyst', 'Analyst', ['analysis'], ['file_read', 'file_write', 'code_run', 'list_dir']),
+    ('agent_reviewer', 'Reviewer', ['review'], ['file_read', 'list_dir']),
+    ('agent_general', 'General', ['*'], ['file_read', 'file_write', 'code_run', 'list_dir']),
+]
 
 
-def build_orchestrator() -> Orchestrator:
-    '''组装一个可用的调度器（目前全是假实现）。'''
+def build_orchestrator(use_llm: bool = False) -> Orchestrator:
+    '''组装调度器；use_llm=True 时在配置完整的情况下接入真实 LLM。'''
+    planner_llm = None
+    agent_llm = None
+    judge_llm = None
+    sandbox = None
+
+    if use_llm:
+        planner_llm = LLMGateway(module='planner')
+        if planner_llm.api_key and planner_llm.base_url and planner_llm.model:
+            agent_llm = LLMGateway(module='agent')
+            judge_model = os.environ.get('CONTRACTNET_JUDGE_MODEL') or ''
+            if not judge_model:
+                logger.warning('未配置 CONTRACTNET_JUDGE_MODEL，裁判将与执行模型相同')
+            judge_llm = LLMGateway(module='judge', model=judge_model or None)
+            sandbox = ToolSandbox()
+            logger.info('本次将调用真实 LLM：model=%s', planner_llm.model)
+        else:
+            planner_llm = None
+            logger.warning('LLM 配置不完整，回退假实现')
+
     orch = Orchestrator(
-        planner=Planner(),
+        planner=Planner(llm=planner_llm),
         auctioneer=Auctioneer(),
-        quality_gate=QualityGate(),
+        quality_gate=QualityGate(judge=judge_llm),
     )
-    # 6 个 Agent，能力声明和 W2 讨论后可以调整
-    orch.register(BaseAgent('agent_coder', 'Coder', ['code', 'design']))
-    orch.register(BaseAgent('agent_tester', 'Tester', ['test']))
-    orch.register(BaseAgent('agent_doc', 'Doc', ['doc']))
-    orch.register(BaseAgent('agent_analyst', 'Analyst', ['analysis']))
-    orch.register(BaseAgent('agent_reviewer', 'Reviewer', ['review']))
-    orch.register(BaseAgent('agent_general', 'General', ['*']))
+    for agent_id, name, task_types, tools in _AGENT_SPECS:
+        orch.register(
+            BaseAgent(
+                agent_id,
+                name,
+                task_types,
+                llm=agent_llm,
+                sandbox=sandbox,
+                tools=tools,
+                memory=AgentMemory(agent_id) if agent_llm is not None else None,
+            )
+        )
     return orch
 
 
@@ -43,9 +86,17 @@ def main() -> None:
 
 @main.command()
 @click.argument('goal')
-def run(goal: str) -> None:
+@click.option('--offline', is_flag=True, help='使用假实现，不调用 LLM')
+def run(goal: str, offline: bool) -> None:
     '''跑一个目标。'''
-    orch = build_orchestrator()
+    orch = build_orchestrator(use_llm=not offline)
+    if offline:
+        mode = '离线假实现（--offline）'
+    elif orch.planner.llm is not None:
+        mode = f'真实 LLM（{orch.planner.llm.model}）'
+    else:
+        mode = '降级假实现（配置不全）'
+    click.echo(f'模式：{mode}')
     result = orch.run(goal)
     click.echo('')
     click.echo('=' * 50)

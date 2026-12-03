@@ -302,3 +302,80 @@ def test_chat_usage_attribution_by_module():
     gw = make_gateway(FakeClient([_Response("a", usage=(2, 3, 5))]), module="agent")
     gw.chat([{"role": "user", "content": "x"}])
     assert gw.usage_by_module["agent"]["total_tokens"] == 5
+
+
+# ──────────────────────────────────────────────
+# OpenCode Go session 自动注入
+# ──────────────────────────────────────────────
+_OPENCODE_BASE = "https://opencode.ai/inference/go/openai/v1"
+
+
+def test_opencode_session_header_is_injected_for_complete():
+    client = FakeClient([_Response("ok")])
+    gw = make_gateway(client, base_url=_OPENCODE_BASE, session_id="sess-1")
+
+    gw.complete("x")
+
+    assert client.completions.calls[0]["extra_headers"] == {
+        "x-opencode-session": "sess-1"
+    }
+
+
+def test_opencode_session_header_is_injected_for_chat():
+    client = FakeClient([_Response("ok")])
+    gw = make_gateway(client, base_url=_OPENCODE_BASE, session_id="sess-1")
+
+    gw.chat([{"role": "user", "content": "x"}])
+
+    assert client.completions.calls[0]["extra_headers"]["x-opencode-session"] == "sess-1"
+
+
+def test_explicit_session_header_wins():
+    client = FakeClient([_Response("ok")])
+    gw = make_gateway(client, base_url=_OPENCODE_BASE, session_id="sess-1")
+
+    gw.complete("x", extra_headers={"x-opencode-session": "caller"})
+
+    assert client.completions.calls[0]["extra_headers"]["x-opencode-session"] == "caller"
+
+
+def test_non_opencode_provider_does_not_get_session_header(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CONTRACTNET_SESSION_ID", raising=False)
+    client = FakeClient([_Response("ok")])
+    gw = make_gateway(client, base_url="https://api.deepseek.com/v1")
+
+    gw.complete("x")
+
+    assert "extra_headers" not in client.completions.calls[0]
+
+
+def test_explicit_session_is_injected_for_non_opencode_provider():
+    client = FakeClient([_Response("ok")])
+    gw = make_gateway(client, base_url="https://api.deepseek.com/v1", session_id="sess-1")
+
+    gw.complete("x")
+
+    assert client.completions.calls[0]["extra_headers"]["x-opencode-session"] == "sess-1"
+
+
+def test_default_session_id_is_stable(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CONTRACTNET_SESSION_ID", raising=False)
+
+    first = make_gateway(FakeClient([]), base_url=_OPENCODE_BASE)
+    second = make_gateway(FakeClient([]), base_url=_OPENCODE_BASE)
+
+    assert first.session_id == "contractnet-default"
+    assert second.session_id == first.session_id
+
+
+def test_session_id_can_come_from_env(monkeypatch):
+    monkeypatch.setenv("CONTRACTNET_SESSION_ID", "env-session")
+    client = FakeClient([_Response("ok")])
+    gw = make_gateway(client, base_url=_OPENCODE_BASE)
+
+    gw.complete("x")
+
+    assert gw.session_id == "env-session"
+    assert client.completions.calls[0]["extra_headers"]["x-opencode-session"] == "env-session"
