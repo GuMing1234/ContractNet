@@ -151,10 +151,20 @@ class Orchestrator:
         dag.update_status(task.task_id, TaskStatus.RUNNING)
         self._dispatched = True
         # TODO(R4/W4): 线程池落地后，这里必须在 submit 之前 agent.set_busy(True)（ADR-10）
-        artifact = agent.execute(contract)
+        try:
+            artifact = agent.execute(contract)
+        except Exception:                  # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
+            logger.exception('任务 %s 执行异常，置 FAILED', task.task_id)
+            dag.update_status(task.task_id, TaskStatus.FAILED)
+            return None
 
         dag.update_status(task.task_id, TaskStatus.REVIEWING)
-        result = self.quality_gate.review(artifact, contract)
+        try:
+            result = self.quality_gate.review(artifact, contract)
+        except Exception:                  # noqa: BLE001 - §4.6：门控异常同样只影响本任务
+            logger.exception('任务 %s 门控异常，置 FAILED', task.task_id)
+            dag.update_status(task.task_id, TaskStatus.FAILED)
+            return None
 
         if result.passed:
             artifact.quality = result.score
