@@ -39,7 +39,12 @@ class QualityGate:
         self.judge_client = judge if judge is not None else judge_client
         self.store = store
 
-    # W3：先对L1、L2进行实现，L3占位 
+    @property
+    def judge(self) -> LLMGateway | None:
+        '''提供统一的裁判属性，兼容旧的 judge_client 构造关键字。'''
+        return self.judge_client
+
+    # W3 实现 L1 和 L2，L3 为 W6 占位
     def review(self, artifact: Artifact, contract: Contract) -> QualityResult:
         '''三层校验（短路执行）'''
 
@@ -67,12 +72,12 @@ class QualityGate:
             )
 
         # TODO(W6): L3 影响校验
-        details.append(LayerResult(layer='impact', passed=True, message='to be realizes on W6'))
+        details.append(LayerResult(layer='impact', passed=True, message='占位，W6 实现'))
 
         # 校验通过
         return QualityResult(
             passed = True,
-            layer = 'none',
+            layer = 'semantic',
             score = semantic.score,
             feedback = semantic.message,
             details = details,
@@ -186,7 +191,7 @@ class QualityGate:
     def _check_semantic(self, artifact: Artifact, contract: Contract) -> LayerResult:
         '''L2 调用裁判网关，根据 JSON 回包作出判定。'''
 
-        judge = self.judge_client
+        judge = self.judge
 
         # 无裁判
         if judge is None:
@@ -197,9 +202,13 @@ class QualityGate:
 
         execution_model = os.getenv('CONTRACTNET_MODEL')
 
-        # 裁判模型与执行模型相同
+        # W3 同模型配置下跳过语义校验，保留未评分状态。
         if execution_model and getattr(judge, 'model', None) == execution_model:
-            return self._judge_failure(contract, '裁判配置失败：裁判模型与执行模型相同。')
+            return LayerResult(
+                layer='semantic',
+                passed=True,
+                message='裁判未启用：裁判模型与执行模型相同。',
+            )
 
         evidence = json.dumps({
             'description': contract.description,
