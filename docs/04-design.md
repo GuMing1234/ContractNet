@@ -975,6 +975,8 @@ class Auctioneer:
 ```
 
 > **capability 的归属（W3）**：上式 capability 由 Auctioneer 现算（复用阶段 1 的判定 + 通配 ×0.85），不采信 `Bid.capability`；Bid 中该值保留 Agent 自报，仅作复盘对照。
+>
+> **权重的来源（W4）**：0.5 / 0.2 / 0.3 是默认值，可由 `CONTRACTNET_W_CAPABILITY` / `_W_COST` / `_W_CONFIDENCE` 覆盖，三项之和必须为 1，否则启动即报错（§11）。
 
 **为什么竞标阶段不调 LLM**：7 个 Agent × 5 个子任务 = 35 次调用。
 按每次 2k token 算，一次目标光竞标就 7 万 token —— **会吃掉整个项目的预算**。
@@ -2290,6 +2292,9 @@ print('ok')
 | 全局步数上限 | `CONTRACTNET_MAX_ROUNDS` | 200 | — |
 | 回放模式 | `CONTRACTNET_REPLAY` | 0 | 1 = 用录制数据，不发真实请求 |
 | 预算上限（元） | `CONTRACTNET_BUDGET` | 无 | 超过即中止 |
+| 评分权重·能力 | `CONTRACTNET_W_CAPABILITY` | 0.5 | 三项之和必须为 1，否则启动即报错 |
+| 评分权重·成本 | `CONTRACTNET_W_COST` | 0.2 | 同上 |
+| 评分权重·置信 | `CONTRACTNET_W_CONFIDENCE` | 0.3 | 同上 |
 
 **优先级**：显式参数 > 环境变量 > `.env` > 默认值
 

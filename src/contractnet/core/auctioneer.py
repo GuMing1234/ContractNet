@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+from contractnet.config import ScoringWeights, load_scoring_weights
 from contractnet.core.types import (
     AuctionResult,
     Bid,
@@ -46,11 +47,10 @@ def _is_exact_match(agent, contract: Contract) -> bool:
 
 
 class Auctioneer:
-    def __init__(self) -> None:
-        # TODO(W3): 权重从 config 读，不要写死在代码里（04-design.md §11 配置设计）。
-        self.w_capability = 0.5
-        self.w_cost = 0.2
-        self.w_confidence = 0.3
+    def __init__(self, weights: ScoringWeights | None = None) -> None:
+        # 权重从 config 读（§11）：CONTRACTNET_W_CAPABILITY / _COST / _CONFIDENCE。
+        # 显式传入优先，便于测试与消融实验固定口径；不传则「环境变量 > .env > 默认值」。
+        self.weights = weights or load_scoring_weights()
         self._history: dict[str, list[Bid]] = {}
         # 复盘用：契约 → {agent_id: 仲裁方实打的分}。不与 Bid 混存，
         # Bid 里的 capability 保留 Agent 的自报值，两者的差额正是「自评是否虚高」的证据。
@@ -197,9 +197,9 @@ class Auctioneer:
         否则老 Agent 会被两处历史重复抬高（§5.2 失效模式）。
         '''
         total = (
-            self.w_capability * capability
-            + self.w_cost * self._cost_eff(bid, contract)
-            + self.w_confidence * bid.confidence
+            self.weights.capability * capability
+            + self.weights.cost * self._cost_eff(bid, contract)
+            + self.weights.confidence * bid.confidence
         )
         return max(0.0, min(1.0, total))
 
@@ -247,7 +247,9 @@ class Auctioneer:
         return []        # ALL_BUSY：等就行；NO_MATCH / TOOLS_MISSING：放宽救不了
 
     def score(self, bid: Bid, contract: Contract) -> float:
-        '''阶段 2 的加权分：0.5·capability + 0.2·cost_eff + 0.3·confidence（§5.2）。
+        '''阶段 2 的加权分：Wc·capability + Wo·cost_eff + Wf·confidence（§5.2）。
+
+        三项权重默认 0.5 / 0.2 / 0.3，可用 `CONTRACTNET_W_*` 覆盖（见 `config.py`）。
 
         ⚠️ 这里的 capability 取自 Bid 的自报值，只用于对外查询与单点验证；
            auction() 内部走 _rank → _weighted_score(_capability(...))，口径以仲裁方算的为准。
