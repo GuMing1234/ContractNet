@@ -10,24 +10,24 @@
 
 ## 目录
 
-| 章   | 内容          | 读者        |
-| --- | ----------- | --------- |
-| 1   | 系统定位与边界     | 全员        |
-| 2   | 总体架构        | 全员        |
-| 3   | 领域模型        | 全员（必读）    |
-| 4   | 核心流程        | 全员（必读）    |
-| 5   | 模块详细设计      | 各模块 owner |
-| 6   | 接口规格汇总      | 全员        |
-| 7   | 架构决策记录（ADR） | 全员        |
-| 8   | 数据与存储       | R7        |
-| 9   | 可观测性        | R8        |
-| 10  | 错误处理与降级     | 全员        |
-| 11  | 配置设计        | R5        |
-| 12  | 非功能需求       | 全员        |
-| 13  | 评估方案        | R8        |
-| 14  | 里程碑与演进      | 全员        |
-| 15  | 风险登记册       | 负责人       |
-| 16  | 附录          | —         |
+| 章 | 内容                | 读者         |
+| -- | ------------------- | ------------ |
+| 1  | 系统定位与边界      | 全员         |
+| 2  | 总体架构            | 全员         |
+| 3  | 领域模型            | 全员（必读） |
+| 4  | 核心流程            | 全员（必读） |
+| 5  | 模块详细设计        | 各模块 owner |
+| 6  | 接口规格汇总        | 全员         |
+| 7  | 架构决策记录（ADR） | 全员         |
+| 8  | 数据与存储          | R7           |
+| 9  | 可观测性            | R8           |
+| 10 | 错误处理与降级      | 全员         |
+| 11 | 配置设计            | R5           |
+| 12 | 非功能需求          | 全员         |
+| 13 | 评估方案            | R8           |
+| 14 | 里程碑与演进        | 全员         |
+| 15 | 风险登记册          | 负责人       |
+| 16 | 附录                | —           |
 
 ---
 
@@ -41,51 +41,51 @@
 
 现有多 Agent 框架（CrewAI / AutoGen / LangGraph）的三个结构性缺陷：
 
-| 痛点         | 表现                            | 我们的对策                |
-| ---------- | ----------------------------- | -------------------- |
-| **静态角色绑定** | Agent 角色在启动时写死，无法按子任务特征动态分配   | 契约广播 + Agent 自主竞标    |
+| 痛点                   | 表现                                                | 我们的对策                             |
+| ---------------------- | --------------------------------------------------- | -------------------------------------- |
+| **静态角色绑定** | Agent 角色在启动时写死，无法按子任务特征动态分配    | 契约广播 + Agent 自主竞标              |
 | **协作语义缺失** | Agent 间自由文本通信，无契约约束，无法检测冗余/冲突 | 结构化契约（输入/输出/约束全部可校验） |
-| **质量不可控**  | 无过程门控，单个错误级联放大                | 三层质量门控 + 运行时重规划      |
+| **质量不可控**   | 无过程门控，单个错误级联放大                        | 三层质量门控 + 运行时重规划            |
 
 ## 1.3 明确的非目标（**本阶段不做**）
 
 写清"不做什么"比写清"做什么"更重要，能防止范围无限膨胀：
 
-| 非目标                 | 原因               |
-| ------------------- | ---------------- |
-| ❌ 通用 Agent 框架 / SDK | 我们是研究型 Demo，不是产品 |
-| ❌ 支持任意 LLM 供应商的全部特性 | 只保证 OpenAI 兼容接口  |
-| ❌ 多租户、权限体系、计费       | 无此需求             |
-| ❌ 分布式部署（多机）         | 单机多进程/协程足够       |
-| ❌ 生产级沙箱（防恶意代码）      | 沙箱只做误操作防护        |
-| ❌ 可视化编排器（拖拽建图）      | 与本项目理念相反         |
-| ❌ 向量检索 / RAG        | 与本项目无关           |
-| ❌ 微调 / 训练           | 只用现成模型           |
+| 非目标                           | 原因                        |
+| -------------------------------- | --------------------------- |
+| ❌ 通用 Agent 框架 / SDK         | 我们是研究型 Demo，不是产品 |
+| ❌ 支持任意 LLM 供应商的全部特性 | 只保证 OpenAI 兼容接口      |
+| ❌ 多租户、权限体系、计费        | 无此需求                    |
+| ❌ 分布式部署（多机）            | 单机多进程/协程足够         |
+| ❌ 生产级沙箱（防恶意代码）      | 沙箱只做误操作防护          |
+| ❌ 可视化编排器（拖拽建图）      | 与本项目理念相反            |
+| ❌ 向量检索 / RAG                | 与本项目无关                |
+| ❌ 微调 / 训练                   | 只用现成模型                |
 
 ## 1.4 目标场景
 
-| 场景               | 输入                           | 系统应完成                                   |
-| ---------------- | ---------------------------- | --------------------------------------- |
-| **S1 全栈 API 生成** | 「实现带 JWT 认证的 Todo API，含测试和文档 | 拆成设计/实现/测试/文档，Coder 与 Tester 并行，冲突时串行化  |
-| **S2 数据分析报告**    | 「分析这份销售数据，找出下降原因并给建议」        | 拆分清洗/统计/可视化/报告；发现数据缺失时**动态插入**补全子任务     |
-| **S3 Bug 修复流水线** | 「修复这个 GitHub Issue」          | 复现/定位/修复/回归；两个 Agent 对根因判断不同时**并行对比取优** |
+| 场景                        | 输入                                       | 系统应完成                                                             |
+| --------------------------- | ------------------------------------------ | ---------------------------------------------------------------------- |
+| **S1 全栈 API 生成**  | 「实现带 JWT 认证的 Todo API，含测试和文档 | 拆成设计/实现/测试/文档，Coder 与 Tester 并行，冲突时串行化            |
+| **S2 数据分析报告**   | 「分析这份销售数据，找出下降原因并给建议」 | 拆分清洗/统计/可视化/报告；发现数据缺失时**动态插入**补全子任务  |
+| **S3 Bug 修复流水线** | 「修复这个 GitHub Issue」                  | 复现/定位/修复/回归；两个 Agent 对根因判断不同时**并行对比取优** |
 
 > **验收基准 = 这三个场景**。第 13 章的评估就基于它们。
 
 ## 1.5 术语表
 
-| 术语                | 含义                        | 易混淆点                                       |
-| ----------------- | ------------------------- | ------------------------------------------ |
-| **Task（任务）**      | 一个可执行的工作单元                | 与 Contract 不同：Task 是「要什么」，Contract 是「怎么验收」 |
-| **Contract（契约）**  | Task 的协议化表达：输入、输出规格、约束、截止 | 一个 Task 失败重试会生成**新 Contract**              |
-| **Bid（出价）**       | Agent 对某个 Contract 的竞标声明  | 不含 LLM 调用结果，纯规则+历史统计                       |
-| **Award（授标）**     | 从多个 Bid 中选出中标者            | 与「指派」不同：指派不经竞标                             |
-| **Artifact（成果物）** | Agent 的产出，带内容与来源信息        | 不是"文件"，可能是一段文本/一个结构化对象                     |
-| **DAG**           | 有向无环图，表达任务依赖              | 环检测是必须的，有环=设计错误                            |
-| **Gate（门控）**      | 成果物入库前的校验                 | 不修改成果物，只判定通过/退回                            |
-| **Replan（重规划）**   | 任务失败后重新分解                 | 与 Retry（重试）不同：重试是原地再来，重规划是拆细/换策略           |
-| **provenance**    | 成果物的来源追踪（谁产出、谁消费）         | 没有它做不了级联冲突检测和回滚                            |
-| **span**          | 一次操作的记录（开始/结束/属性）         | 串起来形成 trace                                |
+| 术语                         | 含义                                          | 易混淆点                                                     |
+| ---------------------------- | --------------------------------------------- | ------------------------------------------------------------ |
+| **Task（任务）**       | 一个可执行的工作单元                          | 与 Contract 不同：Task 是「要什么」，Contract 是「怎么验收」 |
+| **Contract（契约）**   | Task 的协议化表达：输入、输出规格、约束、截止 | 一个 Task 失败重试会生成**新 Contract**                |
+| **Bid（出价）**        | Agent 对某个 Contract 的竞标声明              | 不含 LLM 调用结果，纯规则+历史统计                           |
+| **Award（授标）**      | 从多个 Bid 中选出中标者                       | 与「指派」不同：指派不经竞标                                 |
+| **Artifact（成果物）** | Agent 的产出，带内容与来源信息                | 不是"文件"，可能是一段文本/一个结构化对象                    |
+| **DAG**                | 有向无环图，表达任务依赖                      | 环检测是必须的，有环=设计错误                                |
+| **Gate（门控）**       | 成果物入库前的校验                            | 不修改成果物，只判定通过/退回                                |
+| **Replan（重规划）**   | 任务失败后重新分解                            | 与 Retry（重试）不同：重试是原地再来，重规划是拆细/换策略    |
+| **provenance**         | 成果物的来源追踪（谁产出、谁消费）            | 没有它做不了级联冲突检测和回滚                               |
+| **span**               | 一次操作的记录（开始/结束/属性）              | 串起来形成 trace                                             |
 
 ---
 
@@ -120,23 +120,23 @@
 
 ## 2.2 模块清单与职责矩阵
 
-| 模块                   | 文件                        | 负责                 | **明确不负责**  |
-| -------------------- | ------------------------- | ------------------ | ---------- |
-| **Types**            | `core/types.py`           | 全部数据结构定义           | 任何业务逻辑     |
-| **Planner**          | `core/planner.py`         | 目标→子任务 DAG；失败后重新分解 | 分配、执行、校验   |
-| **Auctioneer**       | `core/auctioneer.py`      | 广播、收 Bid、评分、授标     | 分解、执行、失败处理 |
-| **Agent**            | `core/agent.py`           | 竞标、执行（ReAct）、上报    | 决定谁中标、校验质量 |
-| **Orchestrator**     | `core/orchestrator.py`    | 主循环、状态机、并发、决策      | 各模块内部细节    |
-| **QualityGate**      | `core/quality_gate.py`    | 三层校验、结构化反馈         | 修改成果物、决定重试 |
-| **ConflictResolver** | `core/conflict.py`        | 冲突检测、消解策略          | 判断单个成果物质量  |
-| **LLMGateway**       | `llm/gateway.py`          | 统一模型调用、重试、缓存、预算    | 业务判断       |
-| **ToolSandbox**      | `tools/sandbox.py`        | 工具执行、权限、超时、截断      | 决定调哪个工具    |
+| 模块                       | 文件                        | 负责                                                                                        | **明确不负责**                      |
+| -------------------------- | --------------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| **Types**            | `core/types.py`           | 全部数据结构定义                                                                            | 任何业务逻辑                              |
+| **Planner**          | `core/planner.py`         | 目标→子任务 DAG；失败后重新分解                                                            | 分配、执行、校验                          |
+| **Auctioneer**       | `core/auctioneer.py`      | 广播、收 Bid、评分、授标                                                                    | 分解、执行、失败处理                      |
+| **Agent**            | `core/agent.py`           | 竞标、执行（ReAct）、上报                                                                   | 决定谁中标、校验质量                      |
+| **Orchestrator**     | `core/orchestrator.py`    | 主循环、状态机、并发、决策                                                                  | 各模块内部细节                            |
+| **QualityGate**      | `core/quality_gate.py`    | 三层校验、结构化反馈                                                                        | 修改成果物、决定重试                      |
+| **ConflictResolver** | `core/conflict.py`        | 冲突检测、消解策略                                                                          | 判断单个成果物质量                        |
+| **LLMGateway**       | `llm/gateway.py`          | 统一模型调用、重试、缓存、预算                                                              | 业务判断                                  |
+| **ToolSandbox**      | `tools/sandbox.py`        | 工具执行、权限、超时、截断                                                                  | 决定调哪个工具                            |
 | **BuiltinTools**     | `tools/builtins.py`       | 内置工具实现（`file_read` / `file_write` / `list_dir` / `code_run` / `test_run`） | 权限校验与超时（由 ToolSandbox 统一处理） |
-| **StateStore**       | `memory/store.py`         | 状态与成果物存取、回放        | 校验、判断、决策   |
-| **Tracer**           | `observability/tracer.py` | 日志、span、指标采集       | 修改流程       |
-| **AgentMemory**      | `memory/agent_memory.py`  | 执行日志、能力画像、失败模式、成功模板 | 全局状态管理     |
-| **EventBus**         | `core/event_bus.py`       | 事件发布订阅（协议 + 内存实现）    | 业务判断       |
-| **EvalFramework**    | `eval/`                   | 基准任务、指标计算、实验运行、报告    | 修改系统行为     |
+| **StateStore**       | `memory/store.py`         | 状态与成果物存取、回放                                                                      | 校验、判断、决策                          |
+| **Tracer**           | `observability/tracer.py` | 日志、span、指标采集                                                                        | 修改流程                                  |
+| **AgentMemory**      | `memory/agent_memory.py`  | 执行日志、能力画像、失败模式、成功模板                                                      | 全局状态管理                              |
+| **EventBus**         | `core/event_bus.py`       | 事件发布订阅（协议 + 内存实现）                                                             | 业务判断                                  |
+| **EvalFramework**    | `eval/`                   | 基准任务、指标计算、实验运行、报告                                                          | 修改系统行为                              |
 
 ## 2.3 依赖关系
 
@@ -158,26 +158,27 @@ ToolSandbox ← Agent
 `Ty`=Types，`Pl`=Planner，`Au`=Auctioneer，`Ag`=Agent，`Or`=Orchestrator，`QG`=QualityGate，`Co`=ConflictResolver，`TS`=ToolSandbox，`BT`=BuiltinTools，`LLM`=LLMGateway，`SS`=StateStore，`Tr`=Tracer，`AM`=AgentMemory，`EB`=EventBus，`EF`=EvalFramework。
 
 | 依赖方 \ 被依赖方 | Ty | Pl | Au | Ag | Or | QG | Co | TS | BT | LLM | SS | Tr | AM | EB | EF |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Ty | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| Pl | ✓ | · | · | · | · | · | · | · | · | ✓ | · | ✓ | · | · | · |
-| Au | ✓ | · | · | ✓ | · | · | · | · | · | · | · | ✓ | ✓ | · | · |
-| Ag | ✓ | · | · | · | · | · | · | ✓ | · | ✓ | · | ✓ | ✓ | · | · |
-| Or | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | · | · | · | ✓ | ✓ | ✓ | ✓ | · |
-| QG | ✓ | · | · | · | · | · | · | · | · | ✓ | ✓ | ✓ | · | · | · |
-| Co | ✓ | · | · | · | · | ✓ | · | · | · | · | ✓ | · | · | · | · |
-| TS | ✓ | · | · | · | · | · | · | · | ✓ | · | · | · | · | · | · |
-| BT | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| LLM | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| SS | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| Tr | · | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| AM | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| EB | ✓ | · | · | · | · | · | · | · | · | · | · | · | · | · | · |
-| EF | ✓ | · | · | · | ✓ | · | · | · | · | · | ✓ | · | · | · | · |
+| ----------------- | -- | -- | -- | -- | -- | -- | -- | -- | -- | --- | -- | -- | -- | -- | -- |
+| Ty                | · | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| Pl                | ✓ | · | · | · | · | · | · | · | · | ✓  | · | ✓ | · | · | · |
+| Au                | ✓ | · | · | ✓ | · | · | · | · | · | ·  | · | ✓ | ✓ | · | · |
+| Ag                | ✓ | · | · | · | · | · | · | ✓ | · | ✓  | · | ✓ | ✓ | · | · |
+| Or                | ✓ | ✓ | ✓ | ✓ | · | ✓ | ✓ | · | · | ·  | ✓ | ✓ | ✓ | ✓ | · |
+| QG                | ✓ | · | · | · | · | · | · | · | · | ✓  | ✓ | ✓ | · | · | · |
+| Co                | ✓ | · | · | · | · | ✓ | · | · | · | ·  | ✓ | · | · | · | · |
+| TS                | ✓ | · | · | · | · | · | · | · | ✓ | ·  | · | · | · | · | · |
+| BT                | · | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| LLM               | ✓ | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| SS                | ✓ | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| Tr                | · | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| AM                | ✓ | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| EB                | ✓ | · | · | · | · | · | · | · | · | ·  | · | · | · | · | · |
+| EF                | ✓ | · | · | · | ✓ | · | · | · | · | ·  | ✓ | · | · | · | · |
 
 > 图例：✓ = 已确认的直接依赖（双方报告或代码可见）；· = 无直接依赖。本轮无待确认项。
 >
 > **已确认（2026-11-29）**：
+>
 > - `Conflict → StateStore`：`detect` 读取 events / artifacts 做冲突检测。
 > - `Conflict → QualityGate`：语义矛盾「并行对比取优」时，两份产出送 Gate 评分（§5.6）。
 > - `AgentMemory`：`ExecutionRecord` 用内部字典存，不依赖 StateStore；`record` 由 Orchestrator 调用，`performance` 由 Auctioneer 调用，`reference` 由 Agent 调用。
@@ -189,16 +190,17 @@ ToolSandbox ← Agent
 
 **禁止的依赖方向**（违反会导致循环依赖）：
 
-| 禁止 | 原因 |
-|---|---|
-| Planner → Orchestrator | Planner 不该知道谁在调度它 |
-| Gate → Orchestrator | Gate 只判定，不决策 |
-| Agent → 另一个 Agent | 铁律：禁止 Agent 间直接通信 |
-| Types → 任何模块 | Types 必须是最底层，零依赖 |
+| 禁止                    | 原因                        |
+| ----------------------- | --------------------------- |
+| Planner → Orchestrator | Planner 不该知道谁在调度它  |
+| Gate → Orchestrator    | Gate 只判定，不决策         |
+| Agent → 另一个 Agent   | 铁律：禁止 Agent 间直接通信 |
+| Types → 任何模块       | Types 必须是最底层，零依赖  |
 
 ## 2.4 运行形态
 
 **单进程**。理由：
+
 - 8 人 × 10 周，无跨机需求
 - 单进程便于调试与断点
 - 并发靠**线程池**（W2 定稿，见 ADR-01）
@@ -212,13 +214,13 @@ ToolSandbox ← Agent
 
 ## 2.5 并发模型
 
-| 项 | 决策 |
-|---|---|
-| 并发单元 | Agent 执行（每个 Task 一个线程任务） |
-| 上限 | `max_concurrent`（默认 4，可配置） |
+| 项           | 决策                                               |
+| ------------ | -------------------------------------------------- |
+| 并发单元     | Agent 执行（每个 Task 一个线程任务）               |
+| 上限         | `max_concurrent`（默认 4，可配置）               |
 | Agent 级互斥 | 同一 Agent 同时只能跑一个 Task（`is_busy` 标记） |
-| Gate 校验 | **必须异步**，不能占用主循环（见 ADR-09） |
-| 超时 | 每个 Task 有 wall-clock 超时（默认 180s） |
+| Gate 校验    | **必须异步**，不能占用主循环（见 ADR-09）    |
+| 超时         | 每个 Task 有 wall-clock 超时（默认 180s）          |
 
 ---
 
@@ -245,19 +247,19 @@ Goal(字符串)
 
 ## 3.2 Task
 
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `task_id` | `str` | 是 | 自动生成 `task_<12hex>` |
-| `description` | `str` | 是 | 自然语言任务描述 |
-| `task_type` | `str` | 是 | `code`/`test`/`doc`/`analysis`/`design`/`review` |
-| `depends_on` | `list[str]` | 否 | 依赖的 task_id 列表 |
-| `input_artifacts` | `list[str]` | 否 | 需要的成果物 ID |
-| `output_artifact_id` | `str \| None` | 否 | 产出的成果物 ID |
-| `status` | `TaskStatus` | 是 | 见 3.3 |
-| `retry_count` | `int` | 是 | 已重试次数，默认 0 |
-| `max_retries` | `int` | 是 | 默认 3 |
-| `depth` | `int` | 否 | DAG 层级（用于调试与粒度控制） |
-| `created_at` | `float` | 是 | 时间戳 |
+| 字段                   | 类型           | 必填 | 说明                                                         |
+| ---------------------- | -------------- | ---- | ------------------------------------------------------------ |
+| `task_id`            | `str`        | 是   | 自动生成 `task_<12hex>`                                    |
+| `description`        | `str`        | 是   | 自然语言任务描述                                             |
+| `task_type`          | `str`        | 是   | `code`/`test`/`doc`/`analysis`/`design`/`review` |
+| `depends_on`         | `list[str]`  | 否   | 依赖的 task_id 列表                                          |
+| `input_artifacts`    | `list[str]`  | 否   | 需要的成果物 ID                                              |
+| `output_artifact_id` | `str \| None` | 否   | 产出的成果物 ID                                              |
+| `status`             | `TaskStatus` | 是   | 见 3.3                                                       |
+| `retry_count`        | `int`        | 是   | 已重试次数，默认 0                                           |
+| `max_retries`        | `int`        | 是   | 默认 3                                                       |
+| `depth`              | `int`        | 否   | DAG 层级（用于调试与粒度控制）                               |
+| `created_at`         | `float`      | 是   | 时间戳                                                       |
 
 ## 3.3 TaskStatus 与状态机
 
@@ -284,19 +286,20 @@ TERMINAL_STATUSES = frozenset({DONE, FAILED, REPLANNED, IMPOSSIBLE})
 
 ### 合法转移表
 
-| 当前 | 允许转到 | 触发者 |
-|---|---|---|
-| PENDING | BIDDING | Orchestrator |
-| BIDDING | RUNNING；PENDING（ALL_BUSY 等空闲 / 首次有 scale 建议放宽后重发）；IMPOSSIBLE（NO_MATCH / TOOLS_MISSING / 放宽后仍无人） | Orchestrator |
-| RUNNING | REVIEWING, FAILED | Orchestrator |
-| REVIEWING | DONE, PENDING（重试）, REPLANNED（重规划完成，已被子任务替代）, FAILED（重规划失败 / 不可恢复） | Orchestrator |
-| DONE / FAILED / REPLANNED / IMPOSSIBLE | **（终态，不可转出）** | — |
+| 当前                                   | 允许转到                                                                                                                 | 触发者       |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------ |
+| PENDING                                | BIDDING                                                                                                                  | Orchestrator |
+| BIDDING                                | RUNNING；PENDING（ALL_BUSY 等空闲 / 首次有 scale 建议放宽后重发）；IMPOSSIBLE（NO_MATCH / TOOLS_MISSING / 放宽后仍无人） | Orchestrator |
+| RUNNING                                | REVIEWING, FAILED                                                                                                        | Orchestrator |
+| REVIEWING                              | DONE, PENDING（重试）, REPLANNED（重规划完成，已被子任务替代）, FAILED（重规划失败 / 不可恢复）                          | Orchestrator |
+| DONE / FAILED / REPLANNED / IMPOSSIBLE | **（终态，不可转出）**                                                                                             | —           |
 
 `TaskDAG.update_status` 用 `ALLOWED_TRANSITIONS` 校验；非法转移或未知 `task_id` 抛异常，
 测试见 `tests/test_task_transitions.py`。这是有意的快速失败：状态机错误属于设计错误，
 不应被静默吞掉；`run()` 不捕获此类异常。
 
 > **无人应标的分支（§3.13）**：
+>
 > - `ALL_BUSY`：保持 PENDING 等空闲，不消耗放宽额度；超过 `MAX_BUSY_WAIT_SECONDS`（默认 180s）时主循环 stalled 退出，Task 仍为 PENDING（不伪造终态）。
 > - `NO_MATCH` / `TOOLS_MISSING`：直接 IMPOSSIBLE，不浪费一轮放宽。
 > - `DECLINED`（有 scale 建议）：首次放宽后 PENDING；再无人 → IMPOSSIBLE。
@@ -371,17 +374,17 @@ def update_status(self, task_id, status) -> None:
 
 ## 3.5 Contract
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `contract_id` | `str` | `ctr_<12hex>` |
-| `task_id` | `str` | 关联的任务 |
-| **`task_type`** | `str` | ⚠️ **必须有**（见 ADR-03） |
-| `description` | `str` | 继承自 Task |
-| `input_artifacts` | `list[str]` | 输入成果物 ID |
-| `output_spec` | `OutputSpec` | 见 3.6 |
-| `constraints` | `ContractConstraints` | 见下 |
-| `deadline_steps` | `int` | 最大执行步数 |
-| `created_at` | `float` | — |
+| 字段                    | 类型                    | 说明                               |
+| ----------------------- | ----------------------- | ---------------------------------- |
+| `contract_id`         | `str`                 | `ctr_<12hex>`                    |
+| `task_id`             | `str`                 | 关联的任务                         |
+| **`task_type`** | `str`                 | ⚠️ **必须有**（见 ADR-03） |
+| `description`         | `str`                 | 继承自 Task                        |
+| `input_artifacts`     | `list[str]`           | 输入成果物 ID                      |
+| `output_spec`         | `OutputSpec`          | 见 3.6                             |
+| `constraints`         | `ContractConstraints` | 见下                               |
+| `deadline_steps`      | `int`                 | 最大执行步数                       |
+| `created_at`          | `float`               | —                                 |
 
 **`ContractConstraints`（执行约束）**
 
@@ -396,14 +399,14 @@ class ContractConstraints(BaseModel):
 
 ### 按任务类型的默认约束
 
-| task_type | max_tokens | max_steps | required_tools | threshold |
-|---|---|---|---|---|
-| code | 5000 | 10 | file_write, code_run | 0.80 |
-| test | 3000 | 8 | file_read, code_run | 0.85 |
-| doc | 2000 | 5 | file_read, file_write | 0.75 |
-| analysis | 4000 | 10 | data_read, code_run | 0.80 |
-| design | 3000 | 6 | file_write | 0.80 |
-| review | 2000 | 5 | file_read | 0.80 |
+| task_type | max_tokens | max_steps | required_tools        | threshold |
+| --------- | ---------- | --------- | --------------------- | --------- |
+| code      | 5000       | 10        | file_write, code_run  | 0.80      |
+| test      | 3000       | 8         | file_read, code_run   | 0.85      |
+| doc       | 2000       | 5         | file_read, file_write | 0.75      |
+| analysis  | 4000       | 10        | data_read, code_run   | 0.80      |
+| design    | 3000       | 6         | file_write            | 0.80      |
+| review    | 2000       | 5         | file_read             | 0.80      |
 
 ## 3.6 OutputSpec（**关键设计**）
 
@@ -424,40 +427,40 @@ class OutputSpec(BaseModel):
 
 ### L1 校验方式按类型分派
 
-| kind | L1 校验手段 | 失败示例 |
-|---|---|---|
-| `json` | `jsonschema.validate` | 字段缺失、类型错 |
-| `python` | `ast.parse()` 通过 + 出现 `must_contain` 中的函数/类名 | 语法错误 |
-| `text` | 非空 + 长度 ≥ `min_length` + 含 `must_contain` | 空产出 |
-| `binary` | 文件存在 + 大小 > 阈值 | 写盘失败 |
+| kind       | L1 校验手段                                                | 失败示例         |
+| ---------- | ---------------------------------------------------------- | ---------------- |
+| `json`   | `jsonschema.validate`                                    | 字段缺失、类型错 |
+| `python` | `ast.parse()` 通过 + 出现 `must_contain` 中的函数/类名 | 语法错误         |
+| `text`   | 非空 + 长度 ≥ `min_length` + 含 `must_contain`        | 空产出           |
+| `binary` | 文件存在 + 大小 > 阈值                                     | 写盘失败         |
 
 > ⚠️ **设计陷阱 D-04**：如果只实现 `json.loads` 分支，
 > 代码/文档产物的 L1 会全部走"跳过"或"异常"，等于**门控第一层形同虚设**。
 
 ## 3.7 Bid
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `bid_id` | `str` | `bid_<12hex>` |
-| `contract_id` | `str` | 竞标的契约 |
-| `agent_id` | `str` | 出价方 |
-| `capability` | `float` | 能力匹配度 [0,1]，**纯规则计算** |
-| `estimated_cost` | `int` | 预估 token，用历史均值 |
-| `confidence` | `float` | [0,1]，**用历史成功率，不用 LLM 自报**（ADR-07） |
-| `plan` | `str` | 执行思路简述（可空，省成本） |
+| 字段               | 类型      | 说明                                                   |
+| ------------------ | --------- | ------------------------------------------------------ |
+| `bid_id`         | `str`   | `bid_<12hex>`                                        |
+| `contract_id`    | `str`   | 竞标的契约                                             |
+| `agent_id`       | `str`   | 出价方                                                 |
+| `capability`     | `float` | 能力匹配度 [0,1]，**纯规则计算**                 |
+| `estimated_cost` | `int`   | 预估 token，用历史均值                                 |
+| `confidence`     | `float` | [0,1]，**用历史成功率，不用 LLM 自报**（ADR-07） |
+| `plan`           | `str`   | 执行思路简述（可空，省成本）                           |
 
 ## 3.8 Artifact
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `artifact_id` | `str` | `art_<12hex>` |
-| `task_id` | `str` | 产出它的任务 |
-| `content` | `str` | 内容本体 |
-| `artifact_type` | `str` | `text`/`code`/`data`/`report` |
-| `file_path` | `str \| None` | 若落盘，相对 workspace 的路径 |
-| `quality` | `float \| None` | ⚠️ **未评分必须是 `None`**（ADR-04） |
-| `created_at` | `float` | 时间戳 |
-| `provenance` | `Provenance \| None` | 见下（ADR-08）。**未归档时为 `None`**，归档时由 Orchestrator 填 |
+| 字段              | 类型                  | 说明                                                                    |
+| ----------------- | --------------------- | ----------------------------------------------------------------------- |
+| `artifact_id`   | `str`               | `art_<12hex>`                                                         |
+| `task_id`       | `str`               | 产出它的任务                                                            |
+| `content`       | `str`               | 内容本体                                                                |
+| `artifact_type` | `str`               | `text`/`code`/`data`/`report`                                   |
+| `file_path`     | `str \| None`        | 若落盘，相对 workspace 的路径                                           |
+| `quality`       | `float \| None`      | ⚠️ **未评分必须是 `None`**（ADR-04）                          |
+| `created_at`    | `float`             | 时间戳                                                                  |
+| `provenance`    | `Provenance \| None` | 见下（ADR-08）。**未归档时为 `None`**，归档时由 Orchestrator 填 |
 
 **`Provenance`（来源链）**
 
@@ -486,12 +489,12 @@ class QualityResult(BaseModel):
 
 **`LayerResult`（每层一条）**
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `layer` | `str` | `schema` / `semantic` / `impact` / `none` |
-| `passed` | `bool` | 该层是否通过 |
-| `score` | `float \| None` | ⚠️ 未实际评分时必须是 `None`（ADR-04） |
-| `message` | `str` | 失败原因 / 短路说明 |
+| 字段        | 类型             | 说明                                              |
+| ----------- | ---------------- | ------------------------------------------------- |
+| `layer`   | `str`          | `schema` / `semantic` / `impact` / `none` |
+| `passed`  | `bool`         | 该层是否通过                                      |
+| `score`   | `float \| None` | ⚠️ 未实际评分时必须是 `None`（ADR-04）        |
+| `message` | `str`          | 失败原因 / 短路说明                               |
 
 > 三层校验 W5 才实现，届时若各层字段差异变大（语义层要裁判理由、影响层要级联清单），
 > 按需扩展 `LayerResult`；W2 冻结只保证「过了没有 / 为什么」这两件事能记下来。
@@ -509,11 +512,11 @@ class ConflictType(str, Enum):
 
 **Conflict 实体**（定义在 `core/types.py`）
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `conflict_id` | `str` | `conf_<12hex>` |
+| 字段              | 类型    | 说明                                            |
+| ----------------- | ------- | ----------------------------------------------- |
+| `conflict_id`   | `str` | `conf_<12hex>`                                |
 | `conflict_type` | `str` | 取 `ConflictType` 的 value。W6 收窄为枚举类型 |
-| `description` | `str` | 供消解与日志使用 |
+| `description`   | `str` | 供消解与日志使用                                |
 
 `Resolution`（消解结论）在 W6 随消解策略一并定稿。
 
@@ -564,11 +567,11 @@ class CapabilityProfile(BaseModel):
     base_confidence: float = 0.5  # 冷启动置信度；有历史后按成功率修正（ADR-07）
 ```
 
-| 字段 | 说明 |
-|---|---|
-| `task_types` | 竞标时用于能力匹配；`'*'` 是兜底 Agent，其 `capability` 应略低于精确匹配，否则它总赢 |
-| `tools` | 工具权限的**唯一来源**：`BaseAgent` 按它过滤工具后再传给模型（见 §5.7） |
-| `base_confidence` | 冷启动值。有历史数据后改用历史成功率 + 先验（ADR-07），不用 LLM 自报 |
+| 字段                | 说明                                                                                     |
+| ------------------- | ---------------------------------------------------------------------------------------- |
+| `task_types`      | 竞标时用于能力匹配；`'*'` 是兜底 Agent，其 `capability` 应略低于精确匹配，否则它总赢 |
+| `tools`           | 工具权限的**唯一来源**：`BaseAgent` 按它过滤工具后再传给模型（见 §5.7）         |
+| `base_confidence` | 冷启动值。有历史数据后改用历史成功率 + 先验（ADR-07），不用 LLM 自报                     |
 
 > W3 由 R1 与 R5 一起细化（`tools` 是否需要带参数/权限级别）。当前形状对齐 `BaseAgent` 现有构造参数，保证接口不缺。
 
@@ -579,42 +582,42 @@ class CapabilityProfile(BaseModel):
 
 **`NoBidReason`（无人竞标原因）**
 
-| 成员 | 值 | 含义 | Orchestrator 的动作 |
-|---|---|---|---|
-| `ALL_BUSY` | `all_busy` | 有能力接，但全部忙 | 等待重试；不放宽、不判 IMPOSSIBLE；超过 `MAX_BUSY_WAIT_SECONDS` → 主循环 stalled 退出 |
-| `NO_MATCH` | `no_match` | 没有 Agent 的 task_types 覆盖 | 直接 IMPOSSIBLE（放宽救不了） |
-| `TOOLS_MISSING` | `tools_missing` | 类型匹配，required_tools 不足 | 直接 IMPOSSIBLE，缺口写进日志（不自动削 required_tools） |
-| `DECLINED` | `declined` | 能接且空闲，但 bid() 返回 None | 放宽资源后重发 |
+| 成员              | 值                | 含义                           | Orchestrator 的动作                                                                      |
+| ----------------- | ----------------- | ------------------------------ | ---------------------------------------------------------------------------------------- |
+| `ALL_BUSY`      | `all_busy`      | 有能力接，但全部忙             | 等待重试；不放宽、不判 IMPOSSIBLE；超过 `MAX_BUSY_WAIT_SECONDS` → 主循环 stalled 退出 |
+| `NO_MATCH`      | `no_match`      | 没有 Agent 的 task_types 覆盖  | 直接 IMPOSSIBLE（放宽救不了）                                                            |
+| `TOOLS_MISSING` | `tools_missing` | 类型匹配，required_tools 不足  | 直接 IMPOSSIBLE，缺口写进日志（不自动削 required_tools）                                 |
+| `DECLINED`      | `declined`      | 能接且空闲，但 bid() 返回 None | 放宽资源后重发                                                                           |
 
 **`BidRejection`（单个 Agent 未出价的原因）**
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `agent_id` | `str` | 未出价的 Agent |
-| `reason` | `NoBidReason \| None` | 能力维度结论；`None` 表示能力没问题 |
-| `busy` | `bool` | 时间维度事实，与 `reason` 正交 |
-| `detail` | `str` | 具体缺什么，供日志使用 |
+| 字段         | 类型                   | 说明                                  |
+| ------------ | ---------------------- | ------------------------------------- |
+| `agent_id` | `str`                | 未出价的 Agent                        |
+| `reason`   | `NoBidReason \| None` | 能力维度结论；`None` 表示能力没问题 |
+| `busy`     | `bool`               | 时间维度事实，与 `reason` 正交      |
+| `detail`   | `str`                | 具体缺什么，供日志使用                |
 
 **`RelaxHint`（一条放宽建议）**
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `field` | `str` | 目标字段名，闭集见 §5.2 |
+| 字段       | 类型                         | 说明                                                                                                          |
+| ---------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `field`  | `str`                      | 目标字段名，闭集见 §5.2                                                                                      |
 | `action` | `Literal['scale', 'drop']` | `scale` 放大倍数 / `drop` 去掉该项。**当前只产生 `scale`**：`drop` 等于降低能力门槛，需人工确认 |
-| `value` | `float` | `scale` 时的倍数 |
-| `detail` | `str` | 代价说明，如「去掉 code_run 意味着产出未经执行验证」 |
+| `value`  | `float`                    | `scale` 时的倍数                                                                                            |
+| `detail` | `str`                      | 代价说明，如「去掉 code_run 意味着产出未经执行验证」                                                          |
 
 **`AuctionResult`（一轮竞标的完整结果）**
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `contract_id` | `str` | 本轮竞标的契约 |
-| `winner` | `Bid \| None` | 中标 Bid；无人竞标为 `None` |
-| `winner_score` | `float \| None` | 加权分；未评分时为 `None`，不是 0（ADR-04） |
-| `bids` | `list[Bid]` | 本轮收到的全部出价（含落选） |
-| `rejections` | `list[BidRejection]` | 每个未出价 Agent 的原因 |
-| `reason` | `NoBidReason \| None` | `winner` 为 `None` 时必填 |
-| `relax_hints` | `list[RelaxHint]` | 结构化放宽建议；`quality_threshold` 永不出现 |
+| 字段             | 类型                   | 说明                                           |
+| ---------------- | ---------------------- | ---------------------------------------------- |
+| `contract_id`  | `str`                | 本轮竞标的契约                                 |
+| `winner`       | `Bid \| None`         | 中标 Bid；无人竞标为 `None`                  |
+| `winner_score` | `float \| None`       | 加权分；未评分时为 `None`，不是 0（ADR-04）  |
+| `bids`         | `list[Bid]`          | 本轮收到的全部出价（含落选）                   |
+| `rejections`   | `list[BidRejection]` | 每个未出价 Agent 的原因                        |
+| `reason`       | `NoBidReason \| None` | `winner` 为 `None` 时必填                  |
+| `relax_hints`  | `list[RelaxHint]`    | 结构化放宽建议；`quality_threshold` 永不出现 |
 
 ---
 
@@ -796,13 +799,13 @@ ready(task) ⟺ task.status == PENDING
 
 ## 4.4 终止条件与卡死检测
 
-| 条件 | 处理 |
-|---|---|
-| 全部任务进入终止态 | 正常结束，按 `done/total` 算完成率 |
-| 无就绪任务 + 图未完成 + 无冲突 | **stalled**：记 error 日志，返回部分结果（`success=False`） |
+| 条件                                        | 处理                                                                                                |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 全部任务进入终止态                          | 正常结束，按 `done/total` 算完成率                                                                |
+| 无就绪任务 + 图未完成 + 无冲突              | **stalled**：记 error 日志，返回部分结果（`success=False`）                                 |
 | ALL_BUSY 等待超过 `MAX_BUSY_WAIT_SECONDS` | **stalled**：记 error，Task 保持 PENDING，返回 `success=False`；`metrics['stalled']=True` |
-| 无就绪任务 + 有冲突 | 消解冲突后继续 |
-| 超过全局步数上限（默认 200 轮） | 强制结束，标记 `aborted` |
+| 无就绪任务 + 有冲突                         | 消解冲突后继续                                                                                      |
+| 超过全局步数上限（默认 200 轮）             | 强制结束，标记 `aborted`                                                                          |
 
 > **必须实现 stalled 出口**。没有它，程序会"看起来正常结束"但只完成了 1/4 —— 这是最难发现的一类 bug。
 >
@@ -810,26 +813,26 @@ ready(task) ⟺ task.status == PENDING
 
 ## 4.5 并发控制
 
-| 规则                    | 说明                                   |
-| --------------------- | ------------------------------------ |
-| 最大并发                  | `max_concurrent`（默认 4）               |
-| Agent 互斥              | 同一 Agent 不能并行执行两个 Task               |
-| **忙碌 Agent 在竞标阶段就过滤** | 不要在提交后才排队（见 ADR-10）                  |
-| 超时                    | 每 Task wall-clock 超时（默认 180s），超时视为失败 |
-| 等空闲上限                 | `MAX_BUSY_WAIT_SECONDS`，默认取 `DEFAULT_TASK_TIMEOUT_SECONDS`（180s）；按墙钟算，不按轮数；至少覆盖一个任务超时窗口，W4 换成任务完成事件后删除轮询 |
-| 取消                    | 支持全局 cancel，向所有在跑任务发取消信号             |
+| 规则                                  | 说明                                                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 最大并发                              | `max_concurrent`（默认 4）                                                                                                                            |
+| Agent 互斥                            | 同一 Agent 不能并行执行两个 Task                                                                                                                        |
+| **忙碌 Agent 在竞标阶段就过滤** | 不要在提交后才排队（见 ADR-10）                                                                                                                         |
+| 超时                                  | 每 Task wall-clock 超时（默认 180s），超时视为失败                                                                                                      |
+| 等空闲上限                            | `MAX_BUSY_WAIT_SECONDS`，默认取 `DEFAULT_TASK_TIMEOUT_SECONDS`（180s）；按墙钟算，不按轮数；至少覆盖一个任务超时窗口，W4 换成任务完成事件后删除轮询 |
+| 取消                                  | 支持全局 cancel，向所有在跑任务发取消信号                                                                                                               |
 
 ## 4.6 异常分类与处理矩阵（**必读**）
 
-| 异常类型       | 举例                                  | 处理                     | 是否消耗 retry |
-| ---------- | ----------------------------------- | ---------------------- | ---------- |
-| **瞬态外部错误** | 网络超时、429 限流、503                     | 指数退避重试（在 LLMGateway 内） | 否          |
-| **配置错误**   | 401 无权限、404 模型不存在                   | **立即失败**，不重试，报错退出      | 否          |
-| **产出不合格**  | Schema 不通过、语义不达标                    | 重试（带结构化反馈）             | **是**      |
-| **执行超时**   | Agent 超过 deadline_steps / wall time | 重试（放宽约束）或重规划           | **是**      |
-| **无人竞标** | 全忙 / 没人会 / 缺工具 / 拒标 | ALL_BUSY 等空闲（超限 stalled）；NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE；DECLINED 首次放宽后重发 | 否 |
-| **依赖永不满足** | 上游 REPLANNED 但未改接                   | 视为 stalled             | —          |
-| **代码 bug** | `KeyError`、`AttributeError`         | **不吞**，向上抛，记 error     | 否          |
+| 异常类型               | 举例                                  | 处理                                                                                               | 是否消耗 retry |
+| ---------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------- | -------------- |
+| **瞬态外部错误** | 网络超时、429 限流、503               | 指数退避重试（在 LLMGateway 内）                                                                   | 否             |
+| **配置错误**     | 401 无权限、404 模型不存在            | **立即失败**，不重试，报错退出                                                               | 否             |
+| **产出不合格**   | Schema 不通过、语义不达标             | 重试（带结构化反馈）                                                                               | **是**   |
+| **执行超时**     | Agent 超过 deadline_steps / wall time | 重试（放宽约束）或重规划                                                                           | **是**   |
+| **无人竞标**     | 全忙 / 没人会 / 缺工具 / 拒标         | ALL_BUSY 等空闲（超限 stalled）；NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE；DECLINED 首次放宽后重发 | 否             |
+| **依赖永不满足** | 上游 REPLANNED 但未改接               | 视为 stalled                                                                                       | —             |
+| **代码 bug**     | `KeyError`、`AttributeError`      | **不吞**，向上抛，记 error                                                                   | 否             |
 
 > ⚠️ **禁止**：`except Exception: pass`。任何异常被吞掉，后续只会看到"结果不对但不知道为什么"。
 
@@ -843,11 +846,11 @@ ready(task) ⟺ task.status == PENDING
 
 ### 职责边界
 
-| 负责 | 不负责 |
-|---|---|
-| 目标 → 子任务 DAG | 分配任务 |
+| 负责                                                  | 不负责         |
+| ----------------------------------------------------- | -------------- |
+| 目标 → 子任务 DAG                                    | 分配任务       |
 | 为每个子任务生成 Contract 草案（含 task_type 与约束） | 决定用什么模型 |
-| 失败后的重新分解（拆细 / 合并 / 放宽） | 执行、校验 |
+| 失败后的重新分解（拆细 / 合并 / 放宽）                | 执行、校验     |
 
 ### 接口
 
@@ -881,13 +884,13 @@ prompt 要求：
 
 **② 重规划决策树**
 
-| 失败原因（来自 Gate 的 feedback） | 策略 | 动作 |
-|---|---|---|
-| `schema` 不通过 | 换更强模型 | 新 Contract 带 `preferred_model` |
-| `semantic` 不通过 | 细化分解 | 拆成 2 个子任务 |
-| 超时 | 放宽资源 | `max_steps × 1.5`、`deadline × 1.5`；**不动 quality_threshold** |
-| 冲突 | 串行化 | 给两个任务加重叠依赖 |
-| 其他 | 原样重试 | — |
+| 失败原因（来自 Gate 的 feedback） | 策略       | 动作                                                                        |
+| --------------------------------- | ---------- | --------------------------------------------------------------------------- |
+| `schema` 不通过                 | 换更强模型 | 新 Contract 带 `preferred_model`                                          |
+| `semantic` 不通过               | 细化分解   | 拆成 2 个子任务                                                             |
+| 超时                              | 放宽资源   | `max_steps × 1.5`、`deadline × 1.5`；**不动 quality_threshold** |
+| 冲突                              | 串行化     | 给两个任务加重叠依赖                                                        |
+| 其他                              | 原样重试   | —                                                                          |
 
 **③ 重规划后必须改接下游依赖**
 
@@ -901,12 +904,12 @@ def replan(self, failed, reason):
 
 **④ 四种分解策略**
 
-| 策略 | 触发条件 | 行为 | 阶段 |
-|---|---|---|---|
-| **初次分解** | 用户提交目标 | 全量分解为子任务 DAG | W3 |
-| **细化分解** | 子任务 `retry_count ≥ max_retries` 且语义不达标 | 拆成 2 个更细子任务，继承父任务的 `input_artifacts` | W5 |
-| **合并分解（升级）** | 相邻子任务频繁互相等待，协调开销大于执行开销 | 合并为单个较大子任务，交由单个 Agent 完成 | W7 |
-| **增量分解** | 执行中发现新需求（如数据缺失需补全） | 在当前 DAG 中插入新子任务，并改接下游依赖 | W7 |
+| 策略                       | 触发条件                                           | 行为                                                  | 阶段 |
+| -------------------------- | -------------------------------------------------- | ----------------------------------------------------- | ---- |
+| **初次分解**         | 用户提交目标                                       | 全量分解为子任务 DAG                                  | W3   |
+| **细化分解**         | 子任务 `retry_count ≥ max_retries` 且语义不达标 | 拆成 2 个更细子任务，继承父任务的 `input_artifacts` | W5   |
+| **合并分解（升级）** | 相邻子任务频繁互相等待，协调开销大于执行开销       | 合并为单个较大子任务，交由单个 Agent 完成             | W7   |
+| **增量分解**         | 执行中发现新需求（如数据缺失需补全）               | 在当前 DAG 中插入新子任务，并改接下游依赖             | W7   |
 
 > **合并策略的判定条件**：子任务 `depth` 接近上限，或同一父任务下的子任务之间出现互相等待且总步数低于阈值。
 > 合并时须继承被合并任务的全部 `input_artifacts`，并汇总它们的 `depends_on` 作为合并后任务的依赖。
@@ -915,13 +918,13 @@ def replan(self, failed, reason):
 
 ### 失效模式分析
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 分解出 1 个巨大任务 | prompt 未约束粒度 | 加"3~8 个"硬约束 + 后处理补齐 |
-| DAG 有环 | LLM 生成了回指依赖 | 后处理 DFS 环检测，发现即丢弃边 |
-| 下游任务全部卡死 | 重规划后未改接依赖 | 见 4.4 / ADR-06 |
-| 分解质量随温度波动 | 未固定随机性 | 分解用 `temperature=0` |
-| 失败重规划变成无限拆细 | 没有深度上限 | 加 `depth < 3` 限制，超限标 FAILED |
+| 现象                   | 根因               | 对策                                 |
+| ---------------------- | ------------------ | ------------------------------------ |
+| 分解出 1 个巨大任务    | prompt 未约束粒度  | 加"3~8 个"硬约束 + 后处理补齐        |
+| DAG 有环               | LLM 生成了回指依赖 | 后处理 DFS 环检测，发现即丢弃边      |
+| 下游任务全部卡死       | 重规划后未改接依赖 | 见 4.4 / ADR-06                      |
+| 分解质量随温度波动     | 未固定随机性       | 分解用 `temperature=0`             |
+| 失败重规划变成无限拆细 | 没有深度上限       | 加 `depth < 3` 限制，超限标 FAILED |
 
 ### 测试点
 
@@ -937,12 +940,12 @@ def replan(self, failed, reason):
 
 ### 职责边界
 
-| 负责 | 不负责 |
-|---|---|
-| 广播契约给可用 Agent | Agent 是否出价 |
-| 收集、校验 Bid | 执行 |
-| 综合评分并授标 | 失败处理 |
-| 无竞标时的诊断与放宽建议（重发由 Orchestrator 执行） | — |
+| 负责                                                 | 不负责         |
+| ---------------------------------------------------- | -------------- |
+| 广播契约给可用 Agent                                 | Agent 是否出价 |
+| 收集、校验 Bid                                       | 执行           |
+| 综合评分并授标                                       | 失败处理       |
+| 无竞标时的诊断与放宽建议（重发由 Orchestrator 执行） | —             |
 
 > 无竞标时 Auctioneer **不改任何状态**，只返回 `AuctionResult`：`reason` 说明「没人会 / 都忙着 / 被拒」，
 > `relax_hints` 给出可放宽的字段。Contract 的放宽与重新广播由 Orchestrator 执行（Task 状态只能由 Orchestrator 写，ADR-02）。
@@ -983,13 +986,13 @@ class Auctioneer:
 
 ### 失效模式
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 通配 Agent 总是赢 | `'*'` 判满分 | 通配的 capability 乘 0.85 折扣 |
-| 新 Agent 永远不出价 | 无历史 → confidence 低 | 新 Agent 用先验 0.5，不惩罚 |
-| 历史表现被重复加权 | capability 和 confidence 都含历史 | 二者**只允许一处**含历史 |
-| 成本权重等于没有 | `1/(1+cost/1000)` 差异太小 | 用 `log1p` 归一化，且权重 ≥ 0.2 |
-| 分给忙碌 Agent | 竞标阶段未过滤 busy | 阶段 1 过滤 |
+| 现象                | 根因                              | 对策                               |
+| ------------------- | --------------------------------- | ---------------------------------- |
+| 通配 Agent 总是赢   | `'*'` 判满分                    | 通配的 capability 乘 0.85 折扣     |
+| 新 Agent 永远不出价 | 无历史 → confidence 低           | 新 Agent 用先验 0.5，不惩罚        |
+| 历史表现被重复加权  | capability 和 confidence 都含历史 | 二者**只允许一处**含历史     |
+| 成本权重等于没有    | `1/(1+cost/1000)` 差异太小      | 用 `log1p` 归一化，且权重 ≥ 0.2 |
+| 分给忙碌 Agent      | 竞标阶段未过滤 busy               | 阶段 1 过滤                        |
 
 ### 测试点
 
@@ -1004,11 +1007,11 @@ class Auctioneer:
 
 ### 职责边界
 
-| 负责 | 不负责 |
-|---|---|
-| 评估是否竞标 | 决定谁中标 |
-| 执行契约（ReAct 循环） | 校验自身产出 |
-| 上报成果物与执行记录 | 与其他 Agent 通信（**禁止**） |
+| 负责                   | 不负责                              |
+| ---------------------- | ----------------------------------- |
+| 评估是否竞标           | 决定谁中标                          |
+| 执行契约（ReAct 循环） | 校验自身产出                        |
+| 上报成果物与执行记录   | 与其他 Agent 通信（**禁止**） |
 
 ### 接口
 
@@ -1102,13 +1105,13 @@ if steps >= deadline: 返回部分结果 + 标记 truncated
 
 ### 失效模式
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 第二轮 API 报错 | assistant 消息丢了 tool_calls | 原样回填 |
-| 模型反复调同一个工具 | 工具返回错误但格式是"成功" | 错误必须显式标注 `Error:` |
-| 无限循环 | 没有步数上限 | `while steps < deadline` |
-| 产出为空 | 最后一步是工具调用而非回答 | 兜底：取最后一条 assistant content |
-| 上下文爆掉 | 工具输出太长 | 沙箱截断（默认 10000 字符） |
+| 现象                 | 根因                          | 对策                               |
+| -------------------- | ----------------------------- | ---------------------------------- |
+| 第二轮 API 报错      | assistant 消息丢了 tool_calls | 原样回填                           |
+| 模型反复调同一个工具 | 工具返回错误但格式是"成功"    | 错误必须显式标注 `Error:`        |
+| 无限循环             | 没有步数上限                  | `while steps < deadline`         |
+| 产出为空             | 最后一步是工具调用而非回答    | 兜底：取最后一条 assistant content |
+| 上下文爆掉           | 工具输出太长                  | 沙箱截断（默认 10000 字符）        |
 
 ### 测试点
 
@@ -1141,15 +1144,15 @@ class Orchestrator:
 
 与 `RunResult` 的区别：`RunResult` 是执行结束后的最终结果，`SystemStatus` 是运行中的实时快照。
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `running` | `bool` | 是 | — | 主循环是否正在执行；唯一必填字段 |
-| `goal` | `str \| None` | 否 | `None` | 当前执行目标；空闲时为 `None` |
-| `trace_id` | `str \| None` | 否 | `None` | 当前 trace；空闲时为 `None` |
-| `task_counts` | `dict[str, int]` | 否 | 8 个状态全为 0 | 各状态任务数；键为 `TaskStatus` 的值 |
-| `inflight_task_ids` | `list[str]` | 否 | `[]` | `RUNNING` + `REVIEWING`，不含 `PENDING` / `BIDDING` |
-| `busy_agent_ids` | `list[str]` | 否 | `[]` | 当前 `is_busy=True` 的 Agent id |
-| `used_tokens` | `int \| None` | 否 | `None` | 已用 token 合计；`None` 表示网关未报告，不能当 0 |
+| 字段名                | 类型               | 必填 | 默认值         | 用途                                                        |
+| --------------------- | ------------------ | ---- | -------------- | ----------------------------------------------------------- |
+| `running`           | `bool`           | 是   | —             | 主循环是否正在执行；唯一必填字段                            |
+| `goal`              | `str \| None`     | 否   | `None`       | 当前执行目标；空闲时为 `None`                             |
+| `trace_id`          | `str \| None`     | 否   | `None`       | 当前 trace；空闲时为 `None`                               |
+| `task_counts`       | `dict[str, int]` | 否   | 8 个状态全为 0 | 各状态任务数；键为 `TaskStatus` 的值                      |
+| `inflight_task_ids` | `list[str]`      | 否   | `[]`         | `RUNNING` + `REVIEWING`，不含 `PENDING` / `BIDDING` |
+| `busy_agent_ids`    | `list[str]`      | 否   | `[]`         | 当前 `is_busy=True` 的 Agent id                           |
+| `used_tokens`       | `int \| None`     | 否   | `None`       | 已用 token 合计；`None` 表示网关未报告，不能当 0          |
 
 **口径**：`inflight_task_ids` 含 `REVIEWING`（ADR-09 Gate 异步，排查卡死需具体 id）；`busy_agent_ids` 与它不是同一件事（Agent 在 `execute()` 返回后释放）；展示层判断未知须用 `is None`（JS 中 `=== null`）。
 
@@ -1157,22 +1160,22 @@ class Orchestrator:
 
 见 4.2 伪代码。关键约束：
 
-| 约束 | 原因 |
-|---|---|
-| 主循环里**不得同步调用 LLM** | 会把全系统卡住 |
-| Gate 校验作为独立任务提交 | 同上 |
-| 必须有 stalled 出口 | 否则死循环 |
-| 状态只能通过 `update_status` 改 | 便于统一埋点与回放 |
+| 约束                               | 原因               |
+| ---------------------------------- | ------------------ |
+| 主循环里**不得同步调用 LLM** | 会把全系统卡住     |
+| Gate 校验作为独立任务提交          | 同上               |
+| 必须有 stalled 出口                | 否则死循环         |
+| 状态只能通过 `update_status` 改  | 便于统一埋点与回放 |
 
 ### 失效模式
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 死循环 | 用 `all_done` 做退出条件 | 用 `all_terminal` |
-| 程序"正常结束"但只完成 1/4 | 无 stalled 日志 | 必须打 warning |
-| 一个 Gate 卡住全系统 | Gate 同步执行 | Gate 异步 |
-| 状态不一致 | 多模块写状态 | 单写者 |
-| 忙碌 Agent 收到任务后返回空成果物 | 提交阶段才判 busy | 竞标阶段就过滤 |
+| 现象                              | 根因                       | 对策                |
+| --------------------------------- | -------------------------- | ------------------- |
+| 死循环                            | 用 `all_done` 做退出条件 | 用 `all_terminal` |
+| 程序"正常结束"但只完成 1/4        | 无 stalled 日志            | 必须打 warning      |
+| 一个 Gate 卡住全系统              | Gate 同步执行              | Gate 异步           |
+| 状态不一致                        | 多模块写状态               | 单写者              |
+| 忙碌 Agent 收到任务后返回空成果物 | 提交阶段才判 busy          | 竞标阶段就过滤      |
 
 ### 测试点
 
@@ -1213,22 +1216,22 @@ L3 影响校验（O(n)）
 
 ### 关键约定
 
-| 约定 | 原因 |
-|---|---|
-| **未评分时 `score=None`** | 用阈值冒充会让下游全部指标失真（ADR-04） |
-| Judge 必须与执行模型**不同** | 防自评偏袒 |
-| 裁判失败时**fail-closed**（判不通过并告警），不是 fail-open | 质量门控是防线，不能默认放行（ADR-12） |
-| 反馈必须**结构化**（缺什么，不是"不好"） | 重试时要喂回给 Agent |
+| 约定                                                              | 原因                                     |
+| ----------------------------------------------------------------- | ---------------------------------------- |
+| **未评分时 `score=None`**                                 | 用阈值冒充会让下游全部指标失真（ADR-04） |
+| Judge 必须与执行模型**不同**                                | 防自评偏袒                               |
+| 裁判失败时**fail-closed**（判不通过并告警），不是 fail-open | 质量门控是防线，不能默认放行（ADR-12）   |
+| 反馈必须**结构化**（缺什么，不是"不好"）                    | 重试时要喂回给 Agent                     |
 
 ### 失效模式
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 代码产物的 L1 全部跳过 | 只实现了 json 分支 | 按 kind 分派 |
-| 所有分数都一样 | 无裁判时用阈值充数 | score=None |
-| 裁判输出解析失败就放行 | fallback 默认 passed | 改为 fail-closed |
-| 门控拖慢全系统 | 同步执行 | 异步 |
-| 裁判成本过高 | 每条都评 | 只评未通过 L1 的；语义级可抽样 |
+| 现象                   | 根因                 | 对策                           |
+| ---------------------- | -------------------- | ------------------------------ |
+| 代码产物的 L1 全部跳过 | 只实现了 json 分支   | 按 kind 分派                   |
+| 所有分数都一样         | 无裁判时用阈值充数   | score=None                     |
+| 裁判输出解析失败就放行 | fallback 默认 passed | 改为 fail-closed               |
+| 门控拖慢全系统         | 同步执行             | 异步                           |
+| 裁判成本过高           | 每条都评             | 只评未通过 L1 的；语义级可抽样 |
 
 ### 测试点
 
@@ -1248,32 +1251,32 @@ L3 影响校验（O(n)）
 
 ### 五种检测（全部要落地）
 
-| 类型 | 检测手段 | 实现难度 |
-|---|---|---|
-| **文件写冲突** | 两个 Artifact 的 `file_path` 相同且 `task_id` 不同 | 低（先做） |
-| **依赖违规** | 某个 Artifact 的输入来源状态非 DONE | 低 |
-| **死锁** | wait-for graph 上 DFS 找环 | 中 |
-| **接口不一致** | `ast` 解析两个 .py 产物的函数签名，比对 | 中高 |
-| **语义矛盾** | LLM 裁判对比两条结论（抽样 20%） | 高（可抽样） |
+| 类型                 | 检测手段                                               | 实现难度     |
+| -------------------- | ------------------------------------------------------ | ------------ |
+| **文件写冲突** | 两个 Artifact 的 `file_path` 相同且 `task_id` 不同 | 低（先做）   |
+| **依赖违规**   | 某个 Artifact 的输入来源状态非 DONE                    | 低           |
+| **死锁**       | wait-for graph 上 DFS 找环                             | 中           |
+| **接口不一致** | `ast` 解析两个 .py 产物的函数签名，比对              | 中高         |
+| **语义矛盾**   | LLM 裁判对比两条结论（抽样 20%）                       | 高（可抽样） |
 
 ### 五种消解策略
 
-| 冲突 | 策略 | 说明 |
-|---|---|---|
-| 文件写冲突 | **串行化** | 加依赖，让后者基于前者产出 |
-| 接口不一致 | **定义方先行** | 接口定义任务先完成，调用方重新执行 |
-| 语义矛盾 | **并行对比取优** | 两产出一并送 Gate 评分，取高分 |
-| 依赖违规 | **回滚等待** | 撤销违规产出，等依赖完成 |
-| 死锁 | **强制终止** | 终止环中 retry_count 最高者 |
+| 冲突       | 策略                   | 说明                               |
+| ---------- | ---------------------- | ---------------------------------- |
+| 文件写冲突 | **串行化**       | 加依赖，让后者基于前者产出         |
+| 接口不一致 | **定义方先行**   | 接口定义任务先完成，调用方重新执行 |
+| 语义矛盾   | **并行对比取优** | 两产出一并送 Gate 评分，取高分     |
+| 依赖违规   | **回滚等待**     | 撤销违规产出，等依赖完成           |
+| 死锁       | **强制终止**     | 终止环中 retry_count 最高者        |
 
 ### 失效模式
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 检测不到接口冲突 | 只比字符串不管 AST | 用 `ast` 提取签名 |
+| 现象             | 根因                       | 对策                     |
+| ---------------- | -------------------------- | ------------------------ |
+| 检测不到接口冲突 | 只比字符串不管 AST         | 用 `ast` 提取签名      |
 | 串行化后任务不跑 | 只在运行时改状态，没加依赖 | 改 DAG 的 `depends_on` |
-| 死锁检测跑不到 | 主循环同步阻塞 | 后台线程定期扫 |
-| 语义对比太贵 | 全量对比 | 抽样 20% + 记录覆盖率 |
+| 死锁检测跑不到   | 主循环同步阻塞             | 后台线程定期扫           |
+| 语义对比太贵     | 全量对比                   | 抽样 20% + 记录覆盖率    |
 
 ### 测试点
 
@@ -1300,15 +1303,15 @@ class ToolSandbox:
 
 #### ToolResult
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `tool_name` | `str` | 是 | — | 工具名（`file_read` / `file_write` / `code_run` / `test_run` / `list_dir`），用于审计与错误定位 |
-| `success` | `bool` | 是 | — | 本次工具调用是否成功；消费方据此决定错误呈现，但不应自动重试 |
-| `content` | `str` | 是 | — | 模型可见的结果文本；成功为输出正文，失败由沙箱写成 `Error: ...`（已截断） |
-| `error` | `str \| None` | 否 | `None` | 结构化错误原因（不含 `Error:` 前缀），供测试、日志与审计；成功时为 `None` |
-| `truncated` | `bool` | 否 | `False` | 输出是否因超限被截断；正文末尾同时保留 `...[truncated]` |
-| `exit_code` | `int \| None` | 否 | `None` | `code_run` / `test_run` 的退出码；其他工具为 `None` |
-| `duration_ms` | `int` | 否 | `0` | 工具执行耗时，供 `tool_call` span 与诊断 |
+| 字段名          | 类型           | 必填 | 默认值    | 用途                                                                                                      |
+| --------------- | -------------- | ---- | --------- | --------------------------------------------------------------------------------------------------------- |
+| `tool_name`   | `str`        | 是   | —        | 工具名（`file_read` / `file_write` / `code_run` / `test_run` / `list_dir`），用于审计与错误定位 |
+| `success`     | `bool`       | 是   | —        | 本次工具调用是否成功；消费方据此决定错误呈现，但不应自动重试                                              |
+| `content`     | `str`        | 是   | —        | 模型可见的结果文本；成功为输出正文，失败由沙箱写成 `Error: ...`（已截断）                               |
+| `error`       | `str \| None` | 否   | `None`  | 结构化错误原因（不含 `Error:` 前缀），供测试、日志与审计；成功时为 `None`                             |
+| `truncated`   | `bool`       | 否   | `False` | 输出是否因超限被截断；正文末尾同时保留 `...[truncated]`                                                 |
+| `exit_code`   | `int \| None` | 否   | `None`  | `code_run` / `test_run` 的退出码；其他工具为 `None`                                                 |
+| `duration_ms` | `int`        | 否   | `0`     | 工具执行耗时，供 `tool_call` span 与诊断                                                                |
 
 **不变量**：
 
@@ -1320,14 +1323,14 @@ class ToolSandbox:
 
 #### SandboxLimits
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `max_file_read_bytes` | `int` | 否 | `102_400`（100 KiB） | `file_read` 单次最大读取字节数，属于 I/O 防护上限 |
-| `max_file_write_bytes` | `int` | 否 | `1_048_576`（1 MiB） | `file_write` 单次最大写入字节数；超出直接失败，不部分写入 |
-| `max_output_chars` | `int` | 否 | `10_000` | 单次回填给模型的输出最大字符数（按字符计）；超出截断并置 `truncated=True` |
-| `code_run_timeout_s` | `float` | 否 | `30.0` | `code_run` 超时秒数 |
-| `test_run_timeout_s` | `float` | 否 | `120.0` | `test_run` 超时秒数 |
-| `list_max_depth` | `int` | 否 | `3` | `list_dir` 最大递归深度 |
+| 字段名                   | 类型      | 必填 | 默认值                 | 用途                                                                        |
+| ------------------------ | --------- | ---- | ---------------------- | --------------------------------------------------------------------------- |
+| `max_file_read_bytes`  | `int`   | 否   | `102_400`（100 KiB） | `file_read` 单次最大读取字节数，属于 I/O 防护上限                         |
+| `max_file_write_bytes` | `int`   | 否   | `1_048_576`（1 MiB） | `file_write` 单次最大写入字节数；超出直接失败，不部分写入                 |
+| `max_output_chars`     | `int`   | 否   | `10_000`             | 单次回填给模型的输出最大字符数（按字符计）；超出截断并置 `truncated=True` |
+| `code_run_timeout_s`   | `float` | 否   | `30.0`               | `code_run` 超时秒数                                                       |
+| `test_run_timeout_s`   | `float` | 否   | `120.0`              | `test_run` 超时秒数                                                       |
+| `list_max_depth`       | `int`   | 否   | `3`                  | `list_dir` 最大递归深度                                                   |
 
 **校验约束**（Pydantic）：
 
@@ -1352,39 +1355,39 @@ list_max_depth: int = Field(default=3, ge=0)
 
 #### 截断与失败语义
 
-| 场景 | `success` | `truncated` | `content` / `error` |
-|---|---|---|---|
-| `file_read` 命中 `max_file_read_bytes` 或 `max_output_chars` | `True` | `True` | 返回截断内容，末尾 `...[truncated]` |
-| `file_write` 超过 `max_file_write_bytes` | `False` | `False` | `Error: 文件过大`，不部分写入 |
-| `code_run` / `test_run` 输出超过 `max_output_chars` | 视退出码 | `True` | 截断输出，保留 `exit_code` |
-| `code_run` 非零退出 | `False` | 视输出 | `Error: 非零退出 N`，`content` 保留 stdout/stderr |
-| `test_run` 用例失败 | `False` | 视输出 | `Error: 用例失败`，`content` 保留测试摘要 |
-| `list_dir` 超过 `list_max_depth` | `True` | `True` | 只返回深度内条目 |
-| 未知工具 / 路径越界 / 文件不存在 / 超时 | `False` | `False` | `content` 以 `Error:` 开头 |
+| 场景                                                               | `success` | `truncated` | `content` / `error`                               |
+| ------------------------------------------------------------------ | ----------- | ------------- | ----------------------------------------------------- |
+| `file_read` 命中 `max_file_read_bytes` 或 `max_output_chars` | `True`    | `True`      | 返回截断内容，末尾 `...[truncated]`                 |
+| `file_write` 超过 `max_file_write_bytes`                       | `False`   | `False`     | `Error: 文件过大`，不部分写入                       |
+| `code_run` / `test_run` 输出超过 `max_output_chars`          | 视退出码    | `True`      | 截断输出，保留 `exit_code`                          |
+| `code_run` 非零退出                                              | `False`   | 视输出        | `Error: 非零退出 N`，`content` 保留 stdout/stderr |
+| `test_run` 用例失败                                              | `False`   | 视输出        | `Error: 用例失败`，`content` 保留测试摘要         |
+| `list_dir` 超过 `list_max_depth`                               | `True`    | `True`      | 只返回深度内条目                                      |
+| 未知工具 / 路径越界 / 文件不存在 / 超时                            | `False`   | `False`     | `content` 以 `Error:` 开头                        |
 
 **权限**：工具权限不在 `SandboxLimits` 中；权限矩阵与收窄规则见本节「Agent 与工具权限矩阵」。`BaseAgent` 必须在调用 `execute()` 前校验 `tool_name`；`ToolSandbox` 对未知工具返回 `Error: 未知工具 ...`。
 
 ### 内置工具
 
-| 工具 | 权限 | 限制 |
-|---|---|---|
-| `file_read` | 路径必须在 workspace 内 | 单次 ≤ 100KB |
-| `file_write` | 同上 | 单次 ≤ 1MB |
-| `code_run` | `subprocess`，临时目录 cwd | timeout 30s，输出截断 10,000 字符 |
-| `test_run` | 同 code_run | timeout 120s |
-| `list_dir` | workspace 内 | 深度 ≤ 3 |
+| 工具           | 权限                         | 限制                              |
+| -------------- | ---------------------------- | --------------------------------- |
+| `file_read`  | 路径必须在 workspace 内      | 单次 ≤ 100KB                     |
+| `file_write` | 同上                         | 单次 ≤ 1MB                       |
+| `code_run`   | `subprocess`，临时目录 cwd | timeout 30s，输出截断 10,000 字符 |
+| `test_run`   | 同 code_run                  | timeout 120s                      |
+| `list_dir`   | workspace 内                 | 深度 ≤ 3                         |
 
 ### 工具定义规格
 
 工具以 OpenAI function calling 格式声明，由 `BaseAgent` 按 Agent 权限过滤后传入模型。
 
-| 工具 | 参数 | 成功返回 | 失败返回 |
-|---|---|---|---|
-| `file_read` | `path: str` | 文件内容（≤100KB） | `Error: 路径越界` / `Error: 文件不存在` |
-| `file_write` | `path: str, content: str` | `OK: 已写入 N 字节` | `Error: 路径越界` / `Error: 写入失败` |
-| `list_dir` | `path: str` | 每行一个条目 | `Error: 路径越界` |
-| `code_run` | `code: str, language: str` | stdout + stderr（≤10,000 字符） | `Error: 超时` / `Error: 非零退出 N` |
-| `test_run` | `target: str` | 测试摘要（通过/失败数） | `Error: 超时` / `Error: 用例失败` |
+| 工具           | 参数                         | 成功返回                         | 失败返回                                    |
+| -------------- | ---------------------------- | -------------------------------- | ------------------------------------------- |
+| `file_read`  | `path: str`                | 文件内容（≤100KB）              | `Error: 路径越界` / `Error: 文件不存在` |
+| `file_write` | `path: str, content: str`  | `OK: 已写入 N 字节`            | `Error: 路径越界` / `Error: 写入失败`   |
+| `list_dir`   | `path: str`                | 每行一个条目                     | `Error: 路径越界`                         |
+| `code_run`   | `code: str, language: str` | stdout + stderr（≤10,000 字符） | `Error: 超时` / `Error: 非零退出 N`     |
+| `test_run`   | `target: str`              | 测试摘要（通过/失败数）          | `Error: 超时` / `Error: 用例失败`       |
 
 **三条统一约定**：
 
@@ -1394,14 +1397,14 @@ list_max_depth: int = Field(default=3, ge=0)
 
 ### Agent 与工具权限矩阵
 
-| Agent | file_read | file_write | code_run | test_run | list_dir |
-|---|---|---|---|---|---|
-| Coder | ✅ | ✅ | ✅ | — | ✅ |
-| Tester | ✅ | — | ✅ | ✅ | ✅ |
-| Doc | ✅ | ✅ | — | — | ✅ |
-| Analyst | ✅ | ✅ | ✅ | — | ✅ |
-| Reviewer | ✅ | — | — | — | ✅ |
-| General | ✅ | ✅ | ✅ | — | ✅ |
+| Agent    | file_read | file_write | code_run | test_run | list_dir |
+| -------- | --------- | ---------- | -------- | -------- | -------- |
+| Coder    | ✅        | ✅         | ✅       | —       | ✅       |
+| Tester   | ✅        | —         | ✅       | ✅       | ✅       |
+| Doc      | ✅        | ✅         | —       | —       | ✅       |
+| Analyst  | ✅        | ✅         | ✅       | —       | ✅       |
+| Reviewer | ✅        | —         | —       | —       | ✅       |
+| General  | ✅        | ✅         | ✅       | —       | ✅       |
 
 > 权限由 `CapabilityProfile.tools` 声明；契约中的 `required_tools` 与 `forbidden_tools` 在此基础上进一步收窄。
 
@@ -1410,6 +1413,7 @@ list_max_depth: int = Field(default=3, ge=0)
 > **沙箱是「误操作防护」，不是「安全边界」。** 文档与 README 必须明确写这句，不要宣称能防恶意代码。
 
 必须做：
+
 - 路径规范化后校验前缀（防 `..` 穿越）
 - 符号链接不跟随
 - 命令白名单（如果做）
@@ -1440,12 +1444,12 @@ class LLMGateway:
 
 #### ToolCall
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `id` | `str` | 是 | — | 供应商返回的调用 ID；回填 tool 消息时作为 `tool_call_id`，必须与 assistant 消息一致 |
-| `name` | `str` | 是 | — | 工具名，直接对应沙箱内置工具 |
-| `args` | `dict` | 否 | `{}` | 解析后的调用参数；`args` 属于 §6 明确允许的协议边界例外 |
-| `args_error` | `str \| None` | 否 | `None` | 参数 JSON 解析失败时的错误信息；正常解析为 `None`，此时 `args` 为空字典 |
+| 字段名         | 类型           | 必填 | 默认值   | 用途                                                                                  |
+| -------------- | -------------- | ---- | -------- | ------------------------------------------------------------------------------------- |
+| `id`         | `str`        | 是   | —       | 供应商返回的调用 ID；回填 tool 消息时作为 `tool_call_id`，必须与 assistant 消息一致 |
+| `name`       | `str`        | 是   | —       | 工具名，直接对应沙箱内置工具                                                          |
+| `args`       | `dict`       | 否   | `{}`   | 解析后的调用参数；`args` 属于 §6 明确允许的协议边界例外                            |
+| `args_error` | `str \| None` | 否   | `None` | 参数 JSON 解析失败时的错误信息；正常解析为 `None`，此时 `args` 为空字典           |
 
 **约定**：
 
@@ -1456,18 +1460,18 @@ class LLMGateway:
 
 #### LLMResponse
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `content` | `str` | 是 | — | 模型自然语言输出；纯工具调用轮由网关把供应商的 `None` 归一化为 `''` |
-| `tool_calls` | `list[ToolCall]` | 否 | `[]` | 本轮要执行的工具调用；为空表示模型给出最终回答，ReAct 循环据此退出 |
-| `finish_reason` | `str` | 否 | `''` | `stop` / `tool_calls` / `length` 等，用于判断是否被截断 |
-| `model` | `str` | 否 | `''` | 实际服务模型，便于回放与按模型归因 |
-| `prompt_tokens` | `int \| None` | 否 | `None` | 输入 token 数；`None` 表示供应商未返回，不能当 0 计入成本 |
-| `completion_tokens` | `int \| None` | 否 | `None` | 输出 token 数；`None` 表示供应商未返回 |
-| `total_tokens` | `int \| None` | 否 | `None` | 总 token 数；`None` 表示供应商未返回 |
-| `raw_message` | `dict \| None` | 否 | `None` | 原始 assistant 消息，供下一轮原样回填 |
-| `latency_ms` | `int` | 否 | `0` | 单次调用耗时，供 `llm_call` span |
-| `cached` | `bool` | 否 | `False` | 是否命中缓存/回放，供成本统计与调试 |
+| 字段名                | 类型               | 必填 | 默认值    | 用途                                                                    |
+| --------------------- | ------------------ | ---- | --------- | ----------------------------------------------------------------------- |
+| `content`           | `str`            | 是   | —        | 模型自然语言输出；纯工具调用轮由网关把供应商的 `None` 归一化为 `''` |
+| `tool_calls`        | `list[ToolCall]` | 否   | `[]`    | 本轮要执行的工具调用；为空表示模型给出最终回答，ReAct 循环据此退出      |
+| `finish_reason`     | `str`            | 否   | `''`    | `stop` / `tool_calls` / `length` 等，用于判断是否被截断           |
+| `model`             | `str`            | 否   | `''`    | 实际服务模型，便于回放与按模型归因                                      |
+| `prompt_tokens`     | `int \| None`     | 否   | `None`  | 输入 token 数；`None` 表示供应商未返回，不能当 0 计入成本             |
+| `completion_tokens` | `int \| None`     | 否   | `None`  | 输出 token 数；`None` 表示供应商未返回                                |
+| `total_tokens`      | `int \| None`     | 否   | `None`  | 总 token 数；`None` 表示供应商未返回                                  |
+| `raw_message`       | `dict \| None`    | 否   | `None`  | 原始 assistant 消息，供下一轮原样回填                                   |
+| `latency_ms`        | `int`            | 否   | `0`     | 单次调用耗时，供 `llm_call` span                                      |
+| `cached`            | `bool`           | 否   | `False` | 是否命中缓存/回放，供成本统计与调试                                     |
 
 **约定**：
 
@@ -1483,14 +1487,14 @@ class LLMGateway:
 
 ### 必须实现的能力（团队项目的刚需）
 
-| 能力 | 为什么 |
-|---|---|
-| **重试 + 指数退避** | 网络抖动常见 |
-| **非瞬态错误快速失败** | 401/403/404 重试无意义，浪费时间与日志 |
-| **响应缓存**（prompt hash → response） | 重复实验零成本 |
-| **录制/回放模式** | 测试与联调全用录制数据，**几乎零成本** |
-| **按模块/Agent 归因** | 评估要按模块拆 token，否则指标没意义 |
-| **预算上限 + 限流** | 防单个死循环烧光额度 |
+| 能力                                          | 为什么                                       |
+| --------------------------------------------- | -------------------------------------------- |
+| **重试 + 指数退避**                     | 网络抖动常见                                 |
+| **非瞬态错误快速失败**                  | 401/403/404 重试无意义，浪费时间与日志       |
+| **响应缓存**（prompt hash → response） | 重复实验零成本                               |
+| **录制/回放模式**                       | 测试与联调全用录制数据，**几乎零成本** |
+| **按模块/Agent 归因**                   | 评估要按模块拆 token，否则指标没意义         |
+| **预算上限 + 限流**                     | 防单个死循环烧光额度                         |
 
 ### 测试点
 
@@ -1532,9 +1536,9 @@ CREATE TABLE events (
 
 ### 测试点
 
-- [x] 存取往返不丢字段
+- [X] 存取往返不丢字段
 - [ ] 重启后能读到历史（W7 SQLite；当前内存实现不适用）
-- [x] 能按 trace_id 拉出完整事件序列
+- [X] 能按 trace_id 拉出完整事件序列
 
 ---
 
@@ -1565,35 +1569,35 @@ goal（root）
 
 **谁发起 span**：
 
-| 模块 | span | 说明 |
-|---|---|---|
-| Orchestrator | `goal` / `execute` / `merge` | 根 span、任务执行、合并 |
-| Planner | `plan` / `replan` | 首次分解与重规划 |
-| Auctioneer | `auction` / `bid` / `award` | 一个 contract 一轮 |
-| Agent | `llm_call` / `tool_call` | 由 Agent 发起；LLMGateway / ToolSandbox 只提供字段 |
-| QualityGate | `gate` / `schema` / `semantic` / `impact` | 三层校验及短路 |
-| ConflictResolver | `conflict.resolve`（可选） | 仅记录消解过程；要加先补上面的树节点 |
+| 模块             | span                                              | 说明                                               |
+| ---------------- | ------------------------------------------------- | -------------------------------------------------- |
+| Orchestrator     | `goal` / `execute` / `merge`                | 根 span、任务执行、合并                            |
+| Planner          | `plan` / `replan`                             | 首次分解与重规划                                   |
+| Auctioneer       | `auction` / `bid` / `award`                 | 一个 contract 一轮                                 |
+| Agent            | `llm_call` / `tool_call`                      | 由 Agent 发起；LLMGateway / ToolSandbox 只提供字段 |
+| QualityGate      | `gate` / `schema` / `semantic` / `impact` | 三层校验及短路                                     |
+| ConflictResolver | `conflict.resolve`（可选）                      | 仅记录消解过程；要加先补上面的树节点               |
 
 **不发起 span**：
 
-| 模块 | 原因 |
-|---|---|
-| LLMGateway | 只提供 `usage` / `latency_ms`，由 Agent 的 `llm_call` span 消费 |
-| ToolSandbox | 只提供 `duration_ms` / `truncated`，由 Agent 的 `tool_call` span 消费 |
-| BuiltinTools | 由 ToolSandbox 调用，不单独发起 span；随所属 `tool_call` 记录 |
-| StateStore | 内存操作，耗时在微秒级 |
-| AgentMemory | 每个任务读写一次，画像由 Eval 聚合 |
-| EventBus | 同进程 pub/sub，不贡献可归因耗时 |
-| EvalFramework | 离线叶子，度量载体是 `EvalResult` |
+| 模块          | 原因                                                                        |
+| ------------- | --------------------------------------------------------------------------- |
+| LLMGateway    | 只提供 `usage` / `latency_ms`，由 Agent 的 `llm_call` span 消费       |
+| ToolSandbox   | 只提供 `duration_ms` / `truncated`，由 Agent 的 `tool_call` span 消费 |
+| BuiltinTools  | 由 ToolSandbox 调用，不单独发起 span；随所属 `tool_call` 记录             |
+| StateStore    | 内存操作，耗时在微秒级                                                      |
+| AgentMemory   | 每个任务读写一次，画像由 Eval 聚合                                          |
+| EventBus      | 同进程 pub/sub，不贡献可归因耗时                                            |
+| EvalFramework | 离线叶子，度量载体是 `EvalResult`                                         |
 
 ### 必须采集的指标
 
-| 组 | 指标 |
-|---|---|
-| 任务 | 完成率、平均步数、平均耗时 |
-| 竞标 | 平均竞标数、无竞标率、平均轮数 |
-| 质量 | 首次通过率、平均分、重试率 |
-| 冲突 | 总数、检出率、消解成功率 |
+| 组   | 指标                                         |
+| ---- | -------------------------------------------- |
+| 任务 | 完成率、平均步数、平均耗时                   |
+| 竞标 | 平均竞标数、无竞标率、平均轮数               |
+| 质量 | 首次通过率、平均分、重试率                   |
+| 冲突 | 总数、检出率、消解成功率                     |
 | 成本 | 总 token、每任务 token、调用次数、按模块归因 |
 
 ---
@@ -1602,12 +1606,12 @@ goal（root）
 
 ### 职责边界
 
-| 负责 | 不负责 |
-|---|---|
-| 记录每个 Agent 的执行历史 | 维护全局状态（StateStore 负责） |
-| 维护按任务类型的能力画像 | 存储成果物本体 |
-| 提炼失败模式与成功模板 | 跨 Agent 共享记忆（本期不做） |
-| 为竞标提供历史成功率与平均质量 | 决定谁中标 |
+| 负责                           | 不负责                          |
+| ------------------------------ | ------------------------------- |
+| 记录每个 Agent 的执行历史      | 维护全局状态（StateStore 负责） |
+| 维护按任务类型的能力画像       | 存储成果物本体                  |
+| 提炼失败模式与成功模板         | 跨 Agent 共享记忆（本期不做）   |
+| 为竞标提供历史成功率与平均质量 | 决定谁中标                      |
 
 ### 接口
 
@@ -1624,40 +1628,40 @@ class AgentMemory:
 
 ### 四类数据结构
 
-| 结构 | 关键字段 | 用途 |
-|---|---|---|
-| `ExecutionRecord` | 见下方「ExecutionRecord 字段」 | 原始执行记录 |
-| `AgentPerformance` | 见下方「AgentPerformance 字段」 | 能力画像，供竞标评分使用 |
-| `FailurePattern` | task_type / common_feedback / occurrence_count | 同类失败累计 ≥2 次时提炼，注入后续 prompt |
-| `SuccessTemplate` | task_type / description / steps / quality | 成功案例，按 quality 排序取最优 |
+| 结构                 | 关键字段                                       | 用途                                       |
+| -------------------- | ---------------------------------------------- | ------------------------------------------ |
+| `ExecutionRecord`  | 见下方「ExecutionRecord 字段」                 | 原始执行记录                               |
+| `AgentPerformance` | 见下方「AgentPerformance 字段」                | 能力画像，供竞标评分使用                   |
+| `FailurePattern`   | task_type / common_feedback / occurrence_count | 同类失败累计 ≥2 次时提炼，注入后续 prompt |
+| `SuccessTemplate`  | task_type / description / steps / quality      | 成功案例，按 quality 排序取最优            |
 
 #### ExecutionRecord 字段
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `record_id` | `str` | 否 | `default_factory=lambda: new_id('rec')` | 唯一标识 |
-| `task_id` | `str` | 是 | — | 关联的任务 ID |
-| `agent_id` | `str` | 是 | — | 执行该任务的 Agent ID |
-| `contract_id` | `str` | 是 | — | 关联的契约 ID |
-| `task_type` | `str` | 是 | — | 任务类型；`AgentMemory` 的聚合键 |
-| `success` | `bool \| None` | 否 | `None` | 是否成功；`None` 表示门控尚未回写 |
-| `quality` | `float \| None` | 否 | `None` | 质量得分；未评分时为 `None`（ADR-04） |
-| `steps` | `int` | 否 | `0` | 消耗的执行步数 |
-| `tokens` | `int` | 否 | `0` | 消耗的 token 数 |
-| `feedback` | `str \| None` | 否 | `None` | 结构化反馈（原 `error_msg`）；无反馈为 `None`，`FailurePattern` 依赖它 |
-| `created_at` | `float` | 否 | `default_factory=time.time` | 时间戳 |
+| 字段名          | 类型             | 必填 | 默认值                                    | 用途                                                                         |
+| --------------- | ---------------- | ---- | ----------------------------------------- | ---------------------------------------------------------------------------- |
+| `record_id`   | `str`          | 否   | `default_factory=lambda: new_id('rec')` | 唯一标识                                                                     |
+| `task_id`     | `str`          | 是   | —                                        | 关联的任务 ID                                                                |
+| `agent_id`    | `str`          | 是   | —                                        | 执行该任务的 Agent ID                                                        |
+| `contract_id` | `str`          | 是   | —                                        | 关联的契约 ID                                                                |
+| `task_type`   | `str`          | 是   | —                                        | 任务类型；`AgentMemory` 的聚合键                                           |
+| `success`     | `bool \| None`  | 否   | `None`                                  | 是否成功；`None` 表示门控尚未回写                                          |
+| `quality`     | `float \| None` | 否   | `None`                                  | 质量得分；未评分时为 `None`（ADR-04）                                      |
+| `steps`       | `int`          | 否   | `0`                                     | 消耗的执行步数                                                               |
+| `tokens`      | `int`          | 否   | `0`                                     | 消耗的 token 数                                                              |
+| `feedback`    | `str \| None`   | 否   | `None`                                  | 结构化反馈（原 `error_msg`）；无反馈为 `None`，`FailurePattern` 依赖它 |
+| `created_at`  | `float`        | 否   | `default_factory=time.time`             | 时间戳                                                                       |
 
 #### AgentPerformance 字段
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `agent_id` | `str` | 是 | — | Agent 标识 |
-| `task_type` | `str` | 是 | — | 任务类型；与 `agent_id` 构成复合键，一条画像 = 一个 Agent 在一个任务类型上的表现 |
-| `total_tasks` | `int` | 否 | `0` | 总执行次数 |
-| `success_rate` | `float \| None` | 否 | `None` | 历史成功率；`total_tasks=0` 时为 `None` |
-| `avg_quality` | `float \| None` | 否 | `None` | 平均质量；无评分时为 `None` |
-| `avg_steps` | `float \| None` | 否 | `None` | 平均执行步数；无数据时为 `None` |
-| `avg_cost` | `float \| None` | 否 | `None` | 平均 token 成本；无数据时为 `None` |
+| 字段名           | 类型             | 必填 | 默认值   | 用途                                                                               |
+| ---------------- | ---------------- | ---- | -------- | ---------------------------------------------------------------------------------- |
+| `agent_id`     | `str`          | 是   | —       | Agent 标识                                                                         |
+| `task_type`    | `str`          | 是   | —       | 任务类型；与 `agent_id` 构成复合键，一条画像 = 一个 Agent 在一个任务类型上的表现 |
+| `total_tasks`  | `int`          | 否   | `0`    | 总执行次数                                                                         |
+| `success_rate` | `float \| None` | 否   | `None` | 历史成功率；`total_tasks=0` 时为 `None`                                        |
+| `avg_quality`  | `float \| None` | 否   | `None` | 平均质量；无评分时为 `None`                                                      |
+| `avg_steps`    | `float \| None` | 否   | `None` | 平均执行步数；无数据时为 `None`                                                  |
+| `avg_cost`     | `float \| None` | 否   | `None` | 平均 token 成本；无数据时为 `None`                                               |
 
 > `AgentMemory` 聚合时必须跳过 `success is None` 的记录；上表任一统计量为 `None` 表示「没有数据」，Auctioneer 不得当 0 使用。
 
@@ -1702,14 +1706,14 @@ confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 
 ### 失效模式分析
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 历史学习不生效 | `success` 硬编码、`quality` 未回写 | 由 Orchestrator 在门控后回写 |
-| `success=None` 被计入聚合 | 记录在门控前生成 | 聚合前跳过 `success is None` |
-| 新 Agent 永不出价 | 无历史导致 confidence 偏低 | 无历史时取先验 0.5 |
-| 失败模式库无限膨胀 | 无去重与上限 | 同类型仅保留 1 条，总数 ≤ 20 |
-| 注入内容挤占上下文 | 参考文本过长 | 硬性限制 300 字 |
-| 记忆与画像不一致 | 两处分别更新 | 收敛到单一入口 `record()` |
+| 现象                        | 根因                                   | 对策                           |
+| --------------------------- | -------------------------------------- | ------------------------------ |
+| 历史学习不生效              | `success` 硬编码、`quality` 未回写 | 由 Orchestrator 在门控后回写   |
+| `success=None` 被计入聚合 | 记录在门控前生成                       | 聚合前跳过 `success is None` |
+| 新 Agent 永不出价           | 无历史导致 confidence 偏低             | 无历史时取先验 0.5             |
+| 失败模式库无限膨胀          | 无去重与上限                           | 同类型仅保留 1 条，总数 ≤ 20  |
+| 注入内容挤占上下文          | 参考文本过长                           | 硬性限制 300 字                |
+| 记忆与画像不一致            | 两处分别更新                           | 收敛到单一入口 `record()`    |
 
 ### 测试点
 
@@ -1727,11 +1731,11 @@ confidence = 0.4 × 静态匹配 + 0.6 × 动态表现
 
 ### 职责边界
 
-| 负责 | 不负责 |
-|---|---|
-| 定义基准任务与成功判据 | 修改系统行为 |
-| 计算各项指标 | 决定指标目标值 |
-| 运行实验并产出报告 | 优化系统性能 |
+| 负责                   | 不负责         |
+| ---------------------- | -------------- |
+| 定义基准任务与成功判据 | 修改系统行为   |
+| 计算各项指标           | 决定指标目标值 |
+| 运行实验并产出报告     | 优化系统性能   |
 
 ### 组件结构
 
@@ -1762,12 +1766,12 @@ class BenchmarkTask(BaseModel):
 
 ### 三个类型总览（谁生产、谁消费）
 
-| 类型 | 生产方 | 消费方 |
-|---|---|---|
-| `BenchmarkTask` | R8 手工撰写，存于 `eval/benchmarks/__init__.py` 的 `BENCHMARKS` | `runner.run()`、报告生成器 |
-| `EvalConfig` | 实验者（R8）在实验脚本里显式构造 | `runner.run()`、对比表 |
-| `EvalResult` | `eval/runner.py` 的 `run()`（唯一生产点） | 报告生成器（JSON / Markdown）、W8 对比表 |
-| `MetricStat` | `runner.run()` 跨重复轮汇总时 | 报告生成器 |
+| 类型              | 生产方                                                              | 消费方                                   |
+| ----------------- | ------------------------------------------------------------------- | ---------------------------------------- |
+| `BenchmarkTask` | R8 手工撰写，存于 `eval/benchmarks/__init__.py` 的 `BENCHMARKS` | `runner.run()`、报告生成器             |
+| `EvalConfig`    | 实验者（R8）在实验脚本里显式构造                                    | `runner.run()`、对比表                 |
+| `EvalResult`    | `eval/runner.py` 的 `run()`（唯一生产点）                       | 报告生成器（JSON / Markdown）、W8 对比表 |
+| `MetricStat`    | `runner.run()` 跨重复轮汇总时                                     | 报告生成器                               |
 
 > `MetricStat` 是为满足「中位数 + 范围」拆出的支撑类型（理由见本节末尾），不属三个主类型，
 > 但它出现在 `EvalResult.metrics` 的元素类型里，必须一起定，否则 `EvalResult` 没法落地。
@@ -1776,15 +1780,15 @@ class BenchmarkTask(BaseModel):
 
 「一道题」的完整定义。人工撰写、一次固定；改它等于换数据集，所有历史报告的口径随之失效。
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `benchmark_id` | `str` | 是 | — | 报告外键，取 §13.1 的编号（`B1`/`B2`/`B3`）；同一编号不得复用 |
-| `name` | `str` | 是 | — | 人读名称，如「Todo API 生成」 |
-| `goal` | `str` | 是 | — | 原样交给 `Orchestrator.run(goal)`，不加工、不补充提示词 |
-| `difficulty` | `Literal['easy', 'medium', 'hard']` | 是 | — | 难度分层；报告按难度分组，避免「只挑简单题」涨分 |
-| `success_criteria` | `dict` | 是 | — | 可程序化判据（键 = 判据名，值 = 阈值/期望），由判定器逐条执行 |
-| `needs_human_label` | `list[str]` | 否 | `[]` | 无法程序化判定的项；非空时须人工标注并记录标注人，否则该基准不计入对比 |
-| `optimal_steps` | `int` | 是 | — | 人工预设的最优步骤数，作 `step_efficiency` 的分母（§5.12 指标表的「benchmark 预设」） |
+| 字段名                | 类型                                  | 必填 | 默认值 | 用途                                                                                     |
+| --------------------- | ------------------------------------- | ---- | ------ | ---------------------------------------------------------------------------------------- |
+| `benchmark_id`      | `str`                               | 是   | —     | 报告外键，取 §13.1 的编号（`B1`/`B2`/`B3`）；同一编号不得复用                     |
+| `name`              | `str`                               | 是   | —     | 人读名称，如「Todo API 生成」                                                            |
+| `goal`              | `str`                               | 是   | —     | 原样交给 `Orchestrator.run(goal)`，不加工、不补充提示词                                |
+| `difficulty`        | `Literal['easy', 'medium', 'hard']` | 是   | —     | 难度分层；报告按难度分组，避免「只挑简单题」涨分                                         |
+| `success_criteria`  | `dict`                              | 是   | —     | 可程序化判据（键 = 判据名，值 = 阈值/期望），由判定器逐条执行                            |
+| `needs_human_label` | `list[str]`                         | 否   | `[]` | 无法程序化判定的项；非空时须人工标注并记录标注人，否则该基准不计入对比                   |
+| `optimal_steps`     | `int`                               | 是   | —     | 人工预设的最优步骤数，作 `step_efficiency` 的分母（§5.12 指标表的「benchmark 预设」） |
 
 **校验约束**：
 
@@ -1808,16 +1812,16 @@ optimal_steps: int = Field(gt=0)               # 为 0 会让步骤效率除零
 
 一次实验的「旋钮」。只放会改变实验结果的参数；密钥、Base URL 属于环境（§11），不进配置，否则快照里会带出密钥。
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `config_id` | `str` | 是 | — | 配置标识，即报告 JSON 的 `config`（如 `contractnet_v1` / `single_agent_baseline`），对比表的列名 |
-| `model` | `str` | 否 | `'deepseek-chat'` | 执行模型；与 §11 `CONTRACTNET_MODEL` 同义 |
-| `judge_model` | `str` | 否 | `''` | 裁判模型；空串 = 与 `model` 相同（§11 强烈建议不同） |
-| `max_concurrent` | `int` | 否 | `4` | 并发上限；与 ADR-01 线程池、§11 默认值一致 |
-| `max_tokens` | `int` | 否 | `5000` | 每任务 token 上限，成本兜底 |
-| `max_rounds` | `int` | 否 | `200` | 全局步数上限，防不收敛时跑飞 |
-| `replay` | `bool` | 否 | `False` | 回放模式：用录制数据，不发真实请求 |
-| `budget_cny` | `float \| None` | 否 | `None` | 预算上限（元）；`None` = 不设，超限即中止 |
+| 字段名             | 类型             | 必填 | 默认值              | 用途                                                                                                   |
+| ------------------ | ---------------- | ---- | ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `config_id`      | `str`          | 是   | —                  | 配置标识，即报告 JSON 的 `config`（如 `contractnet_v1` / `single_agent_baseline`），对比表的列名 |
+| `model`          | `str`          | 否   | `'deepseek-chat'` | 执行模型；与 §11 `CONTRACTNET_MODEL` 同义                                                           |
+| `judge_model`    | `str`          | 否   | `''`              | 裁判模型；空串 = 与 `model` 相同（§11 强烈建议不同）                                                |
+| `max_concurrent` | `int`          | 否   | `4`               | 并发上限；与 ADR-01 线程池、§11 默认值一致                                                            |
+| `max_tokens`     | `int`          | 否   | `5000`            | 每任务 token 上限，成本兜底                                                                            |
+| `max_rounds`     | `int`          | 否   | `200`             | 全局步数上限，防不收敛时跑飞                                                                           |
+| `replay`         | `bool`         | 否   | `False`           | 回放模式：用录制数据，不发真实请求                                                                     |
+| `budget_cny`     | `float \| None` | 否   | `None`            | 预算上限（元）；`None` = 不设，超限即中止                                                            |
 
 **校验约束**：
 
@@ -1842,16 +1846,16 @@ budget_cny: float | None = Field(default=None, ge=0)
 
 一次「基准 × 配置 × N 次重复」的汇总，含中位数 / 范围与配置快照，是报告 JSON 的结构化来源。
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `benchmark_id` | `str` | 是 | — | 本次跑的基准，外键指向 `BenchmarkTask.benchmark_id` |
-| `config_id` | `str` | 是 | — | 本次用的配置，外键指向 `EvalConfig.config_id` |
-| `repeat` | `int` | 是 | — | **计划**重复轮数（即 `run(repeat=N)` 传入的值）。实际完成轮数 = `repeat - len(failures)`，可推导，**不单独存字段**（避免两个真相源） |
-| `metrics` | `dict[str, MetricStat]` | 是 | — | 指标名 → 中位数 / 最小值 / 最大值 / 样本数 |
-| `config_snapshot` | `dict` | 是 | — | 报告证据：`model` / `max_concurrent` / `commit` / 运行环境，用于复现 |
-| `failures` | `list[str]` | 否 | `[]` | 未完成的重复轮及原因（如「第 3 轮 LLM 超时」）。**一条对应且仅对应一个未完成轮**（同一轮的多个原因合并为一条），因此 `len(failures)` 唯一确定未完成轮数 |
-| `started_at` | `float` | 否 | `Field(default_factory=time.time)` | 开始时间戳（必须是工厂，见下方不变量） |
-| `duration_s` | `float` | 否 | `0.0` | 整轮墙钟耗时（秒），只作运维参考，不进指标对比 |
+| 字段名              | 类型                      | 必填 | 默认值                               | 用途                                                                                                                                                            |
+| ------------------- | ------------------------- | ---- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `benchmark_id`    | `str`                   | 是   | —                                   | 本次跑的基准，外键指向 `BenchmarkTask.benchmark_id`                                                                                                           |
+| `config_id`       | `str`                   | 是   | —                                   | 本次用的配置，外键指向 `EvalConfig.config_id`                                                                                                                 |
+| `repeat`          | `int`                   | 是   | —                                   | **计划**重复轮数（即 `run(repeat=N)` 传入的值）。实际完成轮数 = `repeat - len(failures)`，可推导，**不单独存字段**（避免两个真相源）            |
+| `metrics`         | `dict[str, MetricStat]` | 是   | —                                   | 指标名 → 中位数 / 最小值 / 最大值 / 样本数                                                                                                                     |
+| `config_snapshot` | `dict`                  | 是   | —                                   | 报告证据：`model` / `max_concurrent` / `commit` / 运行环境，用于复现                                                                                      |
+| `failures`        | `list[str]`             | 否   | `[]`                               | 未完成的重复轮及原因（如「第 3 轮 LLM 超时」）。**一条对应且仅对应一个未完成轮**（同一轮的多个原因合并为一条），因此 `len(failures)` 唯一确定未完成轮数 |
+| `started_at`      | `float`                 | 否   | `Field(default_factory=time.time)` | 开始时间戳（必须是工厂，见下方不变量）                                                                                                                          |
+| `duration_s`      | `float`                 | 否   | `0.0`                              | 整轮墙钟耗时（秒），只作运维参考，不进指标对比                                                                                                                  |
 
 **校验约束**：
 
@@ -1869,31 +1873,32 @@ duration_s: float = Field(default=0.0, ge=0)
 **`metrics` 必含的键（8 个）**：= §9.2 指标定义（6 项）∪ §13.3 必须同时报（5 项）的**并集**，不多不少。
 缺任一项都可以被单指标刷分。
 
-| 键 | 含义 | 单位 |
-|---|---|---|
-| `success_rate` | 任务完成率 = DONE 数 / 总任务数 | 0–1 |
-| `first_pass_rate` | 首次通过率 = 一次 Gate 通过数 / 总任务数 | 0–1 |
-| `step_efficiency` | 步骤效率 = 实际总步数 / `optimal_steps`；1.0 为最优 | 比值 |
-| `avg_steps` | 平均步数 = 实际总步数 / 完成任务数 | 步 |
-| `tokens_per_task` | 总 token / 完成任务数 | token |
-| `duration_ms` | 每任务平均耗时 | 毫秒 |
-| `replan_rate` | 重规划率 = 触发 REPLANNED 的任务数 / 总任务数 | 0–1 |
-| `conflict_detection_rate` | 冲突检出率 = 检出冲突数 / 注入冲突数 | 0–1 |
+| 键                          | 含义                                                  | 单位  |
+| --------------------------- | ----------------------------------------------------- | ----- |
+| `success_rate`            | 任务完成率 = DONE 数 / 总任务数                       | 0–1  |
+| `first_pass_rate`         | 首次通过率 = 一次 Gate 通过数 / 总任务数              | 0–1  |
+| `step_efficiency`         | 步骤效率 = 实际总步数 / `optimal_steps`；1.0 为最优 | 比值  |
+| `avg_steps`               | 平均步数 = 实际总步数 / 完成任务数                    | 步    |
+| `tokens_per_task`         | 总 token / 完成任务数                                 | token |
+| `duration_ms`             | 每任务平均耗时                                        | 毫秒  |
+| `replan_rate`             | 重规划率 = 触发 REPLANNED 的任务数 / 总任务数         | 0–1  |
+| `conflict_detection_rate` | 冲突检出率 = 检出冲突数 / 注入冲突数                  | 0–1  |
 
-| 键 | §9.2 定义项 | §13.3 必报项 |
-|---|---|---|
-| `success_rate` | 任务完成率 | 完成率 |
-| `first_pass_rate` | 首次通过率 | 首次通过率 |
-| `step_efficiency` | 步骤效率 | — |
-| `avg_steps` | — | 平均步数 |
-| `tokens_per_task` | Token 效率 | token |
-| `duration_ms` | — | 耗时（每任务平均，毫秒） |
-| `replan_rate` | 重规划率 | — |
-| `conflict_detection_rate` | 冲突检出率 | — |
+| 键                          | §9.2 定义项 | §13.3 必报项            |
+| --------------------------- | ------------ | ------------------------ |
+| `success_rate`            | 任务完成率   | 完成率                   |
+| `first_pass_rate`         | 首次通过率   | 首次通过率               |
+| `step_efficiency`         | 步骤效率     | —                       |
+| `avg_steps`               | —           | 平均步数                 |
+| `tokens_per_task`         | Token 效率   | token                    |
+| `duration_ms`             | —           | 耗时（每任务平均，毫秒） |
+| `replan_rate`             | 重规划率     | —                       |
+| `conflict_detection_rate` | 冲突检出率   | —                       |
 
 > 一行一个键，空栏表示该项不在对应清单里。
 
 > **`avg_steps` 与 `step_efficiency` 不重复，分母不同**：
+>
 > - `avg_steps` = 实际总步数 / **完成任务数**，衡量单任务的绝对开销；
 > - `step_efficiency` = 实际总步数 / **`optimal_steps`**，衡量相对理论最优的倍数（1.0 为最优）。
 >
@@ -1932,12 +1937,12 @@ duration_s: float = Field(default=0.0, ge=0)
 
 为什么单独拆：报告要求「中位数 + 范围」，且必须能看出样本数。若用 `dict[str, float]`，`median` / `min` / `max` 三个键散落各处、拼错不报错，违反 §6 公约第 1 条。
 
-| 字段名 | 类型 | 必填 | 默认值 | 用途 |
-|---|---|---|---|---|
-| `median` | `float` | 是 | — | 中位数（报告主值） |
-| `min` | `float` | 是 | — | 最小值（范围下界） |
-| `max` | `float` | 是 | — | 最大值（范围上界） |
-| `n` | `int` | 是 | — | 参与统计的样本数（≤ `repeat - len(failures)`，即不超过实际完成轮数） |
+| 字段名     | 类型      | 必填 | 默认值 | 用途                                                                    |
+| ---------- | --------- | ---- | ------ | ----------------------------------------------------------------------- |
+| `median` | `float` | 是   | —     | 中位数（报告主值）                                                      |
+| `min`    | `float` | 是   | —     | 最小值（范围下界）                                                      |
+| `max`    | `float` | 是   | —     | 最大值（范围上界）                                                      |
+| `n`      | `int`   | 是   | —     | 参与统计的样本数（≤ `repeat - len(failures)`，即不超过实际完成轮数） |
 
 **校验约束**：
 
@@ -1961,14 +1966,14 @@ n: int = Field(ge=1)               # 没有样本就不该有这条统计
 
 ### 指标计算规格（`metrics.py`）
 
-| 指标 | 计算式 | 数据来源 |
-|---|---|---|
-| 任务完成率 | `DONE 数 / 总任务数` | DAG 终态 |
-| 首次通过率 | `一次 Gate 通过的任务数 / 总任务数` | Gate 事件 |
-| **步骤效率** | `实际总步数 / 基准预设的最优步骤数` | 执行记录 + benchmark 预设 |
-| 重规划率 | `触发 REPLANNED 的任务数 / 总任务数` | 状态转移事件 |
-| 冲突检出率 | `检出冲突数 / 注入冲突数` | 冲突事件（注入用例） |
-| Token 效率 | `总 token / 完成任务数`，与基线同口径 | LLMGateway 归因 |
+| 指标               | 计算式                                  | 数据来源                  |
+| ------------------ | --------------------------------------- | ------------------------- |
+| 任务完成率         | `DONE 数 / 总任务数`                  | DAG 终态                  |
+| 首次通过率         | `一次 Gate 通过的任务数 / 总任务数`   | Gate 事件                 |
+| **步骤效率** | `实际总步数 / 基准预设的最优步骤数`   | 执行记录 + benchmark 预设 |
+| 重规划率           | `触发 REPLANNED 的任务数 / 总任务数`  | 状态转移事件              |
+| 冲突检出率         | `检出冲突数 / 注入冲突数`             | 冲突事件（注入用例）      |
+| Token 效率         | `总 token / 完成任务数`，与基线同口径 | LLMGateway 归因           |
 
 ### 实验运行器（`runner.py`）
 
@@ -2002,13 +2007,13 @@ def run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalRe
 
 ### 失效模式分析
 
-| 现象 | 根因 | 对策 |
-|---|---|---|
-| 数据无统计意义 | 单次运行 | 强制 `repeat = 5` |
-| 指标被单指标刷分 | 只报 token | 五个指标同时报 |
-| 判据无法判定 | 使用了主观描述 | 校验器拦截，强制移入 `needs_human_label` |
-| 基线口径不一致 | 更换模型或任务集 | 统一任务集、统一模型、统一判据 |
-| 报告无法复现 | 未记录配置与环境 | 报告内嵌配置快照与 commit 号 |
+| 现象             | 根因             | 对策                                       |
+| ---------------- | ---------------- | ------------------------------------------ |
+| 数据无统计意义   | 单次运行         | 强制 `repeat = 5`                        |
+| 指标被单指标刷分 | 只报 token       | 五个指标同时报                             |
+| 判据无法判定     | 使用了主观描述   | 校验器拦截，强制移入 `needs_human_label` |
+| 基线口径不一致   | 更换模型或任务集 | 统一任务集、统一模型、统一判据             |
+| 报告无法复现     | 未记录配置与环境 | 报告内嵌配置快照与 commit 号               |
 
 ### 测试点
 
@@ -2045,10 +2050,10 @@ class EventBus(Protocol):
 
 ### 实现策略（ADR-13）
 
-| 阶段 | 实现 | 说明 |
-|---|---|---|
+| 阶段   | 实现                 | 说明                                         |
+| ------ | -------------------- | -------------------------------------------- |
 | W1–W8 | `InMemoryEventBus` | `list` 存储 + 同步回调，**默认实现** |
-| 二期 | `RedisEventBus` | Pub/Sub 或 Streams，仅在需要跨进程时引入 |
+| 二期   | `RedisEventBus`    | Pub/Sub 或 Streams，仅在需要跨进程时引入     |
 
 > **本期不直接引入 Redis 的理由**：单进程下 Redis 不增加系统能力，只增加调试复杂度与运维负担。
 > 抽象层已隔离变化点，后续切换成本可控。
@@ -2059,16 +2064,16 @@ class EventBus(Protocol):
 
 ### 投递语义
 
-| 实现 | 语义 |
-|---|---|
-| 内存 | 同步、至多一次（进程内不丢失） |
+| 实现  | 语义                                             |
+| ----- | ------------------------------------------------ |
+| 内存  | 同步、至多一次（进程内不丢失）                   |
 | Redis | Streams + consumer group，至少一次；消费方须幂等 |
 
 ### 测试点
 
-- [x] 发布的事件能被 `drain()` 取出，且顺序正确
-- [x] 订阅回调抛异常不影响发布方
-- [x] 替换实现时，调用方代码无需改动
+- [X] 发布的事件能被 `drain()` 取出，且顺序正确
+- [X] 订阅回调抛异常不影响发布方
+- [X] 替换实现时，调用方代码无需改动
 
 ---
 
@@ -2157,23 +2162,24 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 ## 6.2 实现进度对照
 
-| 模块 | 文件 | 状态 | 与本章规格的差距 |
-|---|---|---|---|
-| Types | `core/types.py` | 可用 | 33 类；`ready_tasks` / `all_terminal` / `update_status` 已实现；`update_status` 按 `ALLOWED_TRANSITIONS` 校验（W3 新增）；`Task.status` 仍为公开字段，可直接赋值绕过（W4）；转移测试见 `tests/test_task_transitions.py` |
-| Planner | `core/planner.py` | 骨架 | 分解为写死模板（W3）；`replan` 未实现（W5） |
-| Auctioneer | `core/auctioneer.py` | 可用 | W3：按加权分授标（分数 → 精确匹配 → `agent_id` 三级 tie-break）；capability 由仲裁方现算、通配整体 ×0.85，不采信 `Bid.capability`；`history` 未加锁（W4） |
-| Agent | `core/agent.py` | 最小实现可用 | `execute` 已实现无工具 ReAct：`raw_message` 原样回填、tool 消息带 `tool_call_id`、`args_error` 不进沙箱、工具异常转 `Error:` 回填、`finally` 释放 `is_busy`、`quality=None`；**`chat` 当前 `tools=None`，真实调用只走单轮问答，工具调用路径由单测覆盖，W6 接入**；`bid` 仍返回固定值（W3） |
-| Orchestrator | `core/orchestrator.py` | 骨架 | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
-| QualityGate | `core/quality_gate.py` | 骨架 | 一律放行，三层校验未实现（W5） |
-| ConflictResolver | `core/conflict.py` | 骨架 | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution` |
-| ToolSandbox | `tools/sandbox.py` | 可用 | 工具分发、路径越界/符号链接、超时、输出截断、写入上限已实现；权限仍由 Agent 侧过滤 |
-| LLMGateway | `llm/gateway.py` | 可用 | `complete` / `chat` 已实现；重试、超时、`.env`、缓存/回放、预算、token 归因已覆盖 |
-| StateStore | `memory/store.py` | 可用 | 内存实现；`log_event(e: Event)` 已收口；存取 / 事件过滤测试见 `tests/test_store.py`；生产路径暂无事件写入方（W4） 
-| Tracer | `observability/tracer.py` | 可用 | `span` 已实现；`record_metric` 为桩（W8） |
-| AgentMemory | `memory/agent_memory.py` | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7 |
-| EventBus | `core/event_bus.py` | 可用 | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期 |
-| BuiltinTools | `tools/builtins.py` | 可用 | `file_read` / `file_write` / `list_dir` / `code_run` / `test_run` 已实现；输出按上限限流读取 |
-| EvalFramework | `eval/` | 空壳 | 目录与 `__init__.py` 已存在，无实现；W8 |
+| 模块             | 文件                        | 状态         | 与本章规格的差距                                                                                                                                                                                                                                                                                                       |
+| ---------------- | --------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Types            | `core/types.py`           | 可用         | 33 类；`ready_tasks` / `all_terminal` / `update_status` 已实现；`update_status` 按 `ALLOWED_TRANSITIONS` 校验（W3 新增）；`Task.status` 仍为公开字段，可直接赋值绕过（W4）；转移测试见 `tests/test_task_transitions.py`                                                                                  |
+| Planner          | `core/planner.py`         | 骨架         | 分解为写死模板（W3）；`replan` 未实现（W5）                                                                                                                                                                                                                                                                          |
+| Auctioneer       | `core/auctioneer.py`      | 可用         | W3：按加权分授标（分数 → 精确匹配 → `agent_id` 三级 tie-break）；capability 由仲裁方现算、通配整体 ×0.85，不采信 `Bid.capability`；`history` 未加锁（W4）                                                                                                                                                     |
+| Agent            | `core/agent.py`           | 最小实现可用 | `execute` 已实现无工具 ReAct：`raw_message` 原样回填、tool 消息带 `tool_call_id`、`args_error` 不进沙箱、工具异常转 `Error:` 回填、`finally` 释放 `is_busy`、`quality=None`；**`chat` 当前 `tools=None`，真实调用只走单轮问答，工具调用路径由单测覆盖，W6 接入**；`bid` 仍返回固定值（W3） |
+| Orchestrator     | `core/orchestrator.py`    | 骨架         | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled）                                                                                                                                    |
+| QualityGate      | `core/quality_gate.py`    | 骨架         | L1 已实现（按 kind 分派）；L2 已实现（异常 fail-closed）；
+   L3 占位（W6）                                                                                                                                                                                                                                            |
+| ConflictResolver | `core/conflict.py`        | 骨架         | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution`                                                                                                                                                                                                                                          |
+| ToolSandbox      | `tools/sandbox.py`        | 可用         | 工具分发、路径越界/符号链接、超时、输出截断、写入上限已实现；权限仍由 Agent 侧过滤                                                                                                                                                                                                                                     |
+| LLMGateway       | `llm/gateway.py`          | 可用         | `complete` / `chat` 已实现；重试、超时、`.env`、缓存/回放、预算、token 归因已覆盖                                                                                                                                                                                                                                |
+| StateStore       | `memory/store.py`         | 可用         | 内存实现；`log_event(e: Event)` 已收口；存取 / 事件过滤测试见 `tests/test_store.py`；生产路径暂无事件写入方（W4）                                                                                                                                                                                                  |
+| Tracer           | `observability/tracer.py` | 可用         | `span` 已实现；`record_metric` 为桩（W8）                                                                                                                                                                                                                                                                          |
+| AgentMemory      | `memory/agent_memory.py`  | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7                                                                                                                                                                               |
+| EventBus         | `core/event_bus.py`       | 可用         | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期                                                                                                                                                                                                                                                       |
+| BuiltinTools     | `tools/builtins.py`       | 可用         | `file_read` / `file_write` / `list_dir` / `code_run` / `test_run` 已实现；输出按上限限流读取                                                                                                                                                                                                                 |
+| EvalFramework    | `eval/`                   | 空壳         | 目录与 `__init__.py` 已存在，无实现；W8                                                                                                                                                                                                                                                                              |
 
 > 状态含义：**可用** = 已能承担实际职责；**骨架** = 接口齐备、内部为占位实现；**空壳** = 仅有目录或空文件；**未创建** = 文件尚不存在。
 >
@@ -2183,34 +2189,34 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 
 # 7. 架构决策记录（ADR）
 
-| 编号         | 决策                      | 选择                  | 理由                                | 备选方案为什么不选                |
-| ---------- | ----------------------- | ------------------- | --------------------------------- | ------------------------ |
-| **ADR-01** | 并发模型                    | **线程池**             | LLM 调用是 IO 密集，线程池足够；团队心智负担低       | asyncio 学习成本高，收益在这个规模不明显 |
-| **ADR-02** | 状态写者                    | **Orchestrator 单写** | 多写者必然不一致，且难回放                     | 各模块自己改状态 → 并发竞态          |
-| **ADR-03** | Contract 是否带 task_type  | **必须带**             | 不带就只能去描述文字里猜关键词，导致派错人（已验证的真实 bug） | 靠描述子串匹配 → 中文任务必然失败       |
-| **ADR-04** | 未评分时 quality 取值         | **`None`**          | 用阈值充数会让所有指标失真，且无法分辨真假             | 用 threshold → 下游全部污染     |
-| **ADR-05** | REPLANNED 是否终止态         | **是**               | 否则主循环退不出来                         | 排除 → 死循环                 |
-| **ADR-06** | 重规划后下游依赖                | **改接到新子任务叶子**       | 新子任务的最终产出才是旧任务的替代                 | 把 REPLANNED 当完成 → 下游拿空数据 |
-| **ADR-07** | confidence 来源           | **历史成功率 + 静态先验**    | LLM 自报的置信度是噪声（校准问题）               | LLM 自报 → 普遍虚高且无自知        |
-| **ADR-08** | Artifact 是否记 provenance | **必须记**             | 没它做不了级联冲突检测与回滚                    | 只存内容 → 冲突只能比路径           |
-| **ADR-09** | Gate 在哪执行               | **异步线程**            | 裁判调用 2~5s，同步会卡住整个调度               | 主循环同步 → 系统级串行化           |
-| **ADR-10** | busy Agent 何时过滤         | **竞标阶段**            | 提交后排队等于先授标再等待，且可能返回空成果物           | 提交时判 busy → 浪费重试次数       |
-| **ADR-11** | 竞标是否调 LLM               | **不调**              | 7 Agent × 5 任务 = 35 次调用，会吃掉全部预算   | 调 LLM 估 plan → 成本爆炸      |
-| **ADR-12** | 裁判失败时                   | **fail-closed**     | 门控是防线，默认放行等于没防线                   | fail-open → 质量指标虚假       |
-| **ADR-13** | 通信层形态                   | **抽象接口 + 内存实现**    | 单进程下 Redis 不增加能力；抽象层已隔离二期变化点      | 直接引入 Redis → 约 40h，且调试复杂度上升 |
-| **ADR-14** | 对比基线数量                  | **单 Agent + 一个现成框架（硬性）** | 可回答"是否优于成熟方案"，同时控制复现成本           | 复现两个框架 → 约 40h，易陷入调试    |
-| **ADR-15** | 指标目标值                   | **完成率 ≥80%、Token 降 ≥25%（基于 5 次重复中位数）** | 3 个基准任务上 85% 等同全过，无容错空间         | 维持 85%/30% → 数据难以成立        |
+| 编号             | 决策                                 | 选择                                                                                                         | 理由                                                                                                                                         | 备选方案为什么不选                                                                                                 |
+| ---------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **ADR-01** | 并发模型                             | **线程池**                                                                                             | LLM 调用是 IO 密集，线程池足够；团队心智负担低                                                                                               | asyncio 学习成本高，收益在这个规模不明显                                                                           |
+| **ADR-02** | 状态写者                             | **Orchestrator 单写**                                                                                  | 多写者必然不一致，且难回放                                                                                                                   | 各模块自己改状态 → 并发竞态                                                                                       |
+| **ADR-03** | Contract 是否带 task_type            | **必须带**                                                                                             | 不带就只能去描述文字里猜关键词，导致派错人（已验证的真实 bug）                                                                               | 靠描述子串匹配 → 中文任务必然失败                                                                                 |
+| **ADR-04** | 未评分时 quality 取值                | **`None`**                                                                                           | 用阈值充数会让所有指标失真，且无法分辨真假                                                                                                   | 用 threshold → 下游全部污染                                                                                       |
+| **ADR-05** | REPLANNED 是否终止态                 | **是**                                                                                                 | 否则主循环退不出来                                                                                                                           | 排除 → 死循环                                                                                                     |
+| **ADR-06** | 重规划后下游依赖                     | **改接到新子任务叶子**                                                                                 | 新子任务的最终产出才是旧任务的替代                                                                                                           | 把 REPLANNED 当完成 → 下游拿空数据                                                                                |
+| **ADR-07** | confidence 来源                      | **历史成功率 + 静态先验**                                                                              | LLM 自报的置信度是噪声（校准问题）                                                                                                           | LLM 自报 → 普遍虚高且无自知                                                                                       |
+| **ADR-08** | Artifact 是否记 provenance           | **必须记**                                                                                             | 没它做不了级联冲突检测与回滚                                                                                                                 | 只存内容 → 冲突只能比路径                                                                                         |
+| **ADR-09** | Gate 在哪执行                        | **异步线程**                                                                                           | 裁判调用 2~5s，同步会卡住整个调度                                                                                                            | 主循环同步 → 系统级串行化                                                                                         |
+| **ADR-10** | busy Agent 何时过滤                  | **竞标阶段**                                                                                           | 提交后排队等于先授标再等待，且可能返回空成果物                                                                                               | 提交时判 busy → 浪费重试次数                                                                                      |
+| **ADR-11** | 竞标是否调 LLM                       | **不调**                                                                                               | 7 Agent × 5 任务 = 35 次调用，会吃掉全部预算                                                                                                | 调 LLM 估 plan → 成本爆炸                                                                                         |
+| **ADR-12** | 裁判失败时                           | **fail-closed**                                                                                        | 门控是防线，默认放行等于没防线                                                                                                               | fail-open → 质量指标虚假                                                                                          |
+| **ADR-13** | 通信层形态                           | **抽象接口 + 内存实现**                                                                                | 单进程下 Redis 不增加能力；抽象层已隔离二期变化点                                                                                            | 直接引入 Redis → 约 40h，且调试复杂度上升                                                                         |
+| **ADR-14** | 对比基线数量                         | **单 Agent + 一个现成框架（硬性）**                                                                    | 可回答"是否优于成熟方案"，同时控制复现成本                                                                                                   | 复现两个框架 → 约 40h，易陷入调试                                                                                 |
+| **ADR-15** | 指标目标值                           | **完成率 ≥80%、Token 降 ≥25%（基于 5 次重复中位数）**                                                | 3 个基准任务上 85% 等同全过，无容错空间                                                                                                      | 维持 85%/30% → 数据难以成立                                                                                       |
 | **ADR-16** | 无人竞标时怎么把「为什么」交给调度器 | **`auction` 直接返回 `AuctionResult`（`reason` + `relax_hints`）；`is_busy` 只读、单一来源** | `Bid \| None` 装不下原因；另开 `diagnose()` 会二次查询到已变化的 `is_busy`，并把预筛规则复制成两份。一次返回让调用方必须处理 `reason` | 事后补一个诊断接口 → 诊断会说谎、规则必然漂移；由调用方预筛忙碌 → 把 Auctioneer 变瞎，分不清「没人会」和「都忙」 |
 
 ---
 
 # 8. 数据与存储设计
 
-| 层 | 内容 | 介质 | 生命周期 |
-|---|---|---|---|
-| 热 | 当前 DAG、进行中 Contract、Agent busy 状态 | 内存 | 进程内 |
-| 温 | 本次执行的成果物、事件 | 内存 → SQLite | 任务结束落盘 |
-| 冷 | 历史执行记录 | SQLite | 永久（可手动清理） |
+| 层 | 内容                                       | 介质           | 生命周期           |
+| -- | ------------------------------------------ | -------------- | ------------------ |
+| 热 | 当前 DAG、进行中 Contract、Agent busy 状态 | 内存           | 进程内             |
+| 温 | 本次执行的成果物、事件                     | 内存 → SQLite | 任务结束落盘       |
+| 冷 | 历史执行记录                               | SQLite         | 永久（可手动清理） |
 
 **保留策略**：`runs/` 目录按 `goal_id` 分文件夹，保留最近 20 次，超出提示用户清理。
 
@@ -2229,23 +2235,23 @@ logger.info('task=%s done agent=%s quality=%s steps=%d',
 print('ok')
 ```
 
-| 级别 | 用途 |
-|---|---|
-| DEBUG | 每次 LLM 调用、每个工具调用的入参出参（默认关闭） |
-| INFO | 状态转移、授标、门控结论 |
-| WARNING | 无竞标、跳过校验、stalled |
-| ERROR | 异常、不可恢复错误 |
+| 级别    | 用途                                              |
+| ------- | ------------------------------------------------- |
+| DEBUG   | 每次 LLM 调用、每个工具调用的入参出参（默认关闭） |
+| INFO    | 状态转移、授标、门控结论                          |
+| WARNING | 无竞标、跳过校验、stalled                         |
+| ERROR   | 异常、不可恢复错误                                |
 
 ## 9.2 指标定义
 
-| 指标 | 定义 | 目标 |
-|---|---|---|
-| 任务完成率 | DONE / 总任务 | ≥ 80% |
-| 首次通过率 | 一次 Gate 通过的比例 | ≥ 60% |
-| 重规划率 | 触发重规划的子任务比例 | ≤ 20% |
-| **步骤效率** | 实际总步数 / 基准预设的最优步骤数 | ≤ 1.5x |
-| 冲突检出率 | 检出数 / 注入的已知冲突数 | ≥ 90% |
-| Token 效率 | 总 token / 完成任务数 | 对比单 Agent 基线降 ≥ 25% |
+| 指标               | 定义                              | 目标                       |
+| ------------------ | --------------------------------- | -------------------------- |
+| 任务完成率         | DONE / 总任务                     | ≥ 80%                     |
+| 首次通过率         | 一次 Gate 通过的比例              | ≥ 60%                     |
+| 重规划率           | 触发重规划的子任务比例            | ≤ 20%                     |
+| **步骤效率** | 实际总步数 / 基准预设的最优步骤数 | ≤ 1.5x                    |
+| 冲突检出率         | 检出数 / 注入的已知冲突数         | ≥ 90%                     |
+| Token 效率         | 总 token / 完成任务数             | 对比单 Agent 基线降 ≥ 25% |
 
 > ⚠️ **报告指标时必须同时报完成率与成本**。只报成本会被"少干活"刷分。
 
@@ -2269,32 +2275,32 @@ print('ok')
 
 ## 10.2 不可恢复情形
 
-| 情形 | 处理 |
-|---|---|
-| 无 API Key / 认证失败 | 启动即报错退出，给出明确提示 |
-| DAG 有环且修不掉 | 判定 Planner 失败，回退到兜底模板 |
-| 全局步数超限 | 强制结束，输出已完成部分 + 诊断信息 |
-| 磁盘写入失败 | 降级为纯内存模式并告警 |
+| 情形                  | 处理                                |
+| --------------------- | ----------------------------------- |
+| 无 API Key / 认证失败 | 启动即报错退出，给出明确提示        |
+| DAG 有环且修不掉      | 判定 Planner 失败，回退到兜底模板   |
+| 全局步数超限          | 强制结束，输出已完成部分 + 诊断信息 |
+| 磁盘写入失败          | 降级为纯内存模式并告警              |
 
 ---
 
 # 11. 配置设计
 
-| 配置项 | 环境变量 | 默认 | 说明 |
-|---|---|---|---|
-| API Key | `CONTRACTNET_API_KEY` | 无（必填） | — |
-| Base URL | `CONTRACTNET_BASE_URL` | DeepSeek | OpenAI 兼容 |
-| 执行模型 | `CONTRACTNET_MODEL` | `deepseek-chat` | — |
-| 裁判模型 | `CONTRACTNET_JUDGE_MODEL` | 同执行模型 | **强烈建议不同** |
-| OpenCode 会话 | `CONTRACTNET_SESSION_ID` | `contractnet-default` | `opencode.ai` 自动注入；显式配置时其他地址也注入 |
-| 最大并发 | `CONTRACTNET_MAX_CONCURRENT` | 4 | — |
-| 每任务 token 上限 | `CONTRACTNET_MAX_TOKENS` | 5000 | — |
-| 全局步数上限 | `CONTRACTNET_MAX_ROUNDS` | 200 | — |
-| 回放模式 | `CONTRACTNET_REPLAY` | 0 | 1 = 用录制数据，不发真实请求 |
-| 预算上限（元） | `CONTRACTNET_BUDGET` | 无 | 超过即中止 |
-| 评分权重·能力 | `CONTRACTNET_W_CAPABILITY` | 0.5 | 三项之和必须为 1，否则启动即报错 |
-| 评分权重·成本 | `CONTRACTNET_W_COST` | 0.2 | 同上 |
-| 评分权重·置信 | `CONTRACTNET_W_CONFIDENCE` | 0.3 | 同上 |
+| 配置项            | 环境变量                       | 默认                    | 说明                                               |
+| ----------------- | ------------------------------ | ----------------------- | -------------------------------------------------- |
+| API Key           | `CONTRACTNET_API_KEY`        | 无（必填）              | —                                                 |
+| Base URL          | `CONTRACTNET_BASE_URL`       | DeepSeek                | OpenAI 兼容                                        |
+| 执行模型          | `CONTRACTNET_MODEL`          | `deepseek-chat`       | —                                                 |
+| 裁判模型          | `CONTRACTNET_JUDGE_MODEL`    | 同执行模型              | **强烈建议不同**                             |
+| OpenCode 会话     | `CONTRACTNET_SESSION_ID`     | `contractnet-default` | `opencode.ai` 自动注入；显式配置时其他地址也注入 |
+| 最大并发          | `CONTRACTNET_MAX_CONCURRENT` | 4                       | —                                                 |
+| 每任务 token 上限 | `CONTRACTNET_MAX_TOKENS`     | 5000                    | —                                                 |
+| 全局步数上限      | `CONTRACTNET_MAX_ROUNDS`     | 200                     | —                                                 |
+| 回放模式          | `CONTRACTNET_REPLAY`         | 0                       | 1 = 用录制数据，不发真实请求                       |
+| 预算上限（元）    | `CONTRACTNET_BUDGET`         | 无                      | 超过即中止                                         |
+| 评分权重·能力    | `CONTRACTNET_W_CAPABILITY`   | 0.5                     | 三项之和必须为 1，否则启动即报错                   |
+| 评分权重·成本    | `CONTRACTNET_W_COST`         | 0.2                     | 同上                                               |
+| 评分权重·置信    | `CONTRACTNET_W_CONFIDENCE`   | 0.3                     | 同上                                               |
 
 **优先级**：显式参数 > 环境变量 > `.env` > 默认值
 
@@ -2302,14 +2308,14 @@ print('ok')
 
 # 12. 非功能需求
 
-| 维度 | 要求 | 验收 |
-|---|---|---|
-| **可测试性** | 不配 API Key 也能跑全部单测 | `pytest` 零网络调用 |
+| 维度               | 要求                          | 验收                          |
+| ------------------ | ----------------------------- | ----------------------------- |
+| **可测试性** | 不配 API Key 也能跑全部单测   | `pytest` 零网络调用         |
 | **可调试性** | 任意一次失败都能从 trace 还原 | 有 trace_id，能按 task 拉事件 |
-| **成本可控** | 单次完整目标 ≤ 10 万 token | 有归因统计 |
-| **启动速度** | 冷启动 < 3s | — |
-| **可移植** | Windows / macOS / Linux | CI 至少跑一个 Linux |
-| **代码规范** | ruff 无警告 | pre-commit 强制 |
+| **成本可控** | 单次完整目标 ≤ 10 万 token   | 有归因统计                    |
+| **启动速度** | 冷启动 < 3s                   | —                            |
+| **可移植**   | Windows / macOS / Linux       | CI 至少跑一个 Linux           |
+| **代码规范** | ruff 无警告                   | pre-commit 强制               |
 
 ---
 
@@ -2317,11 +2323,11 @@ print('ok')
 
 ## 13.1 基准任务
 
-| 编号 | 名称 | 难度 | 成功判据（可程序化） |
-|---|---|---|---|
-| B1 | Todo API 生成 | 中 | 测试全绿 + 3 个端点存在 + README 存在 |
-| B2 | 数据分析报告 | 中 | 报告含 3 条结论 + 图表文件存在 |
-| B3 | Bug 修复 | 高 | 修复后测试绿 + 回归测试新增 |
+| 编号 | 名称          | 难度 | 成功判据（可程序化）                  |
+| ---- | ------------- | ---- | ------------------------------------- |
+| B1   | Todo API 生成 | 中   | 测试全绿 + 3 个端点存在 + README 存在 |
+| B2   | 数据分析报告  | 中   | 报告含 3 条结论 + 图表文件存在        |
+| B3   | Bug 修复      | 高   | 修复后测试绿 + 回归测试新增           |
 
 > 判据里**不能出现**「结论有意义」这类无法程序化的描述。必须人间标注的，要单独标注并记录标注人。
 
@@ -2352,34 +2358,35 @@ print('ok')
 
 ## 14.2 阶段交付物
 
-| 周   | 交付物            | 硬标准                   |
-| --- | -------------- | --------------------- |
-| W1  | 行走骨架           | `main` 一条命令跑出 4 个假成果物 |
-| W2  | **接口冻结**       | 8 人能各自画图并说出自己模块 I/O   |
-| W3  | 真实现替换假实现       | 至少 3 个模块真跑，`main` 仍能跑 |
-| W4  | 对照检查           | 完成设计一致性复核，输出差异与整改清单         |
-| W5  | Gate 三层 + 重试   | 能拦住一个故意做坏的成果物         |
-| W6  | **MVP**        | B1 端到端通过              |
-| W7  | 冲突检测 + 存储 + 回放 | 能检出文件冲突并正确消解          |
-| W8  | 评估 + 基线        | 第一张对比表（5 次重复）         |
-| W9  | 文档 + Demo      | 新人 30 分钟能跑起来          |
-| W10 | 缓冲与收尾      | 项目材料与演示视频             |
+| 周  | 交付物                 | 硬标准                                 |
+| --- | ---------------------- | -------------------------------------- |
+| W1  | 行走骨架               | `main` 一条命令跑出 4 个假成果物     |
+| W2  | **接口冻结**     | 8 人能各自画图并说出自己模块 I/O       |
+| W3  | 真实现替换假实现       | 至少 3 个模块真跑，`main` 仍能跑     |
+| W4  | 对照检查               | 完成设计一致性复核，输出差异与整改清单 |
+| W5  | Gate 三层 + 重试       | 能拦住一个故意做坏的成果物             |
+| W6  | **MVP**          | B1 端到端通过                          |
+| W7  | 冲突检测 + 存储 + 回放 | 能检出文件冲突并正确消解               |
+| W8  | 评估 + 基线            | 第一张对比表（5 次重复）               |
+| W9  | 文档 + Demo            | 新人 30 分钟能跑起来                   |
+| W10 | 缓冲与收尾             | 项目材料与演示视频                     |
 
 **本期新增模块的落地时点**
 
-| 模块 | 时点 | 前置依赖 |
-|---|---|---|
-| `EventBus` 抽象（内存实现） | W2 | 随接口冻结一并定稿 |
-| 内置工具集 `tools/builtins.py` | W3 | Agent 执行依赖 |
-| `AgentMemory`（骨架 → 完整） | W5 → W7 | 竞标评分依赖 confidence |
-| 合并分解策略 | W7 | 依赖冲突检测产生的协调数据 |
-| `EvalFramework` | W8 | MVP 稳定后 |
+| 模块                             | 时点     | 前置依赖                   |
+| -------------------------------- | -------- | -------------------------- |
+| `EventBus` 抽象（内存实现）    | W2       | 随接口冻结一并定稿         |
+| 内置工具集 `tools/builtins.py` | W3       | Agent 执行依赖             |
+| `AgentMemory`（骨架 → 完整）  | W5 → W7 | 竞标评分依赖 confidence    |
+| 合并分解策略                     | W7       | 依赖冲突检测产生的协调数据 |
+| `EvalFramework`                | W8       | MVP 稳定后                 |
 
 ## 14.3 终态定义
 
 > 一个能够自主完成协作拓扑决策，并可量化证明其相对单 Agent 方案优势的系统。
 
 具体包含：
+
 1. 三层门控全部生效，且分数为真实评分
 2. 五种冲突全部可检出，且均有对应消解动作
 3. 重规划能正确改接依赖，不丢失下游任务
@@ -2391,27 +2398,27 @@ print('ok')
 
 ## 14.4 二期方向（明确不在本期）
 
-| 方向 | 价值 | 前置条件 |
-|---|---|---|
-| 接入 MCP 工具生态 | 工具层标准化 | 沙箱稳定后 |
-| Agent 能力自学习（bandit） | 竞标更准 | 有足够历史数据 |
-| 人机协作（门控失败时人工介入） | 实用性 | 门控稳定 |
-| 多租户 | 产品化 | 无 |
+| 方向                           | 价值         | 前置条件       |
+| ------------------------------ | ------------ | -------------- |
+| 接入 MCP 工具生态              | 工具层标准化 | 沙箱稳定后     |
+| Agent 能力自学习（bandit）     | 竞标更准     | 有足够历史数据 |
+| 人机协作（门控失败时人工介入） | 实用性       | 门控稳定       |
+| 多租户                         | 产品化       | 无             |
 
 ---
 
 # 15. 风险登记册
 
-| # | 风险 | 概率 | 影响 | 对策 |
-|---|---|---|---|---|
-| R1 | 接口未冻结就并行开发 → 集成崩 | 高 | 高 | W2 强制冻结接口，并以现场绘制流程图作为验收条件 |
-| R2 | 关键成员投入度下降 → 关键路径断裂 | 中 | 高 | 设主负责人与备份人，关键路径双人覆盖 |
-| R3 | LLM 成本超预算 | 中 | 中 | 网关强制缓存/预算；竞标零 LLM |
-| R4 | 冲突检测做成"假检测"（只实现了 3 种） | 中 | 中 | 5 种逐项验收，写测试 |
-| R5 | 评估数据不成立（样本太少） | 高 | 中 | 5 次重复 + 人工标注 |
-| R6 | 越到后期发现架构缺陷 | 中 | 高 | W4 对照检查打提前量 |
-| R7 | 一次提交几千行（无法解释来源） | 中 | 高 | 小步提交纪律 |
-| R8 | 重规划逻辑写错导致任务丢失 | 中 | 高 | ADR-06 的改接 + 卡死检测 |
+| #  | 风险                                  | 概率 | 影响 | 对策                                            |
+| -- | ------------------------------------- | ---- | ---- | ----------------------------------------------- |
+| R1 | 接口未冻结就并行开发 → 集成崩        | 高   | 高   | W2 强制冻结接口，并以现场绘制流程图作为验收条件 |
+| R2 | 关键成员投入度下降 → 关键路径断裂    | 中   | 高   | 设主负责人与备份人，关键路径双人覆盖            |
+| R3 | LLM 成本超预算                        | 中   | 中   | 网关强制缓存/预算；竞标零 LLM                   |
+| R4 | 冲突检测做成"假检测"（只实现了 3 种） | 中   | 中   | 5 种逐项验收，写测试                            |
+| R5 | 评估数据不成立（样本太少）            | 高   | 中   | 5 次重复 + 人工标注                             |
+| R6 | 越到后期发现架构缺陷                  | 中   | 高   | W4 对照检查打提前量                             |
+| R7 | 一次提交几千行（无法解释来源）        | 中   | 高   | 小步提交纪律                                    |
+| R8 | 重规划逻辑写错导致任务丢失            | 中   | 高   | ADR-06 的改接 + 卡死检测                        |
 
 ---
 
@@ -2419,12 +2426,12 @@ print('ok')
 
 ## A. 待定问题（Open Questions）
 
-| #   | 问题                        | 需在何时决定 | 负责人 |
-| --- | ------------------------- | ------ | --- |
-| Q1  | 是否接入 SQLite（还是全程内存）       | W5     | R7  |
-| Q2  | 语义冲突抽样比例                  | W6     | R7  |
-| Q3  | 是否做 Dashboard（还是纯 CLI 输出） | W7     | R8  |
-| Q4  | 对比基线是否包含一个现成框架            | W8     | 负责人 |
+| #  | 问题                                | 需在何时决定 | 负责人 |
+| -- | ----------------------------------- | ------------ | ------ |
+| Q1 | 是否接入 SQLite（还是全程内存）     | W5           | R7     |
+| Q2 | 语义冲突抽样比例                    | W6           | R7     |
+| Q3 | 是否做 Dashboard（还是纯 CLI 输出） | W7           | R8     |
+| Q4 | 对比基线是否包含一个现成框架        | W8           | 负责人 |
 
 ## B. 与本项目无关的技术（明确不需要）
 
@@ -2432,8 +2439,8 @@ LangChain / LangGraph 的 DSL、向量库 / RAG、微调、K8s、前端框架、
 
 ## C. 变更记录
 
-| 版本   | 日期         | 变更                    | 作者  |
-| ---- | ---------- | --------------------- | --- |
+| 版本 | 日期       | 变更                              | 作者   |
+| ---- | ---------- | --------------------------------- | ------ |
 | v1.0 | 2026-11-16 | 初版，含 12 条 ADR 与已知陷阱清单 | 宋旭涛 |
 
 ---
