@@ -12,13 +12,30 @@ from pathlib import Path
 
 import pytest
 
-from contractnet.config import ScoringWeights, load_scoring_weights
+from contractnet.config import (
+    ENV_W_CAPABILITY,
+    ENV_W_CONFIDENCE,
+    ENV_W_COST,
+    ScoringWeights,
+    load_scoring_weights,
+)
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.types import Bid, Contract, ContractConstraints
 
 # 指向一个不存在的 .env，保证测试不受开发机上的 .env 影响。
 NO_ENV_FILE = Path('__no_such_env__')
+
+
+@pytest.fixture(autouse=True)
+def _isolate_weight_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    '''清掉机器上可能已有的三个权重环境变量。
+
+    没有这一步，「默认值」类用例会读到别人（或 CI）导出的 CONTRACTNET_W_*，
+    结果取决于跑测试的机器，而不是代码。
+    '''
+    for name in (ENV_W_CAPABILITY, ENV_W_COST, ENV_W_CONFIDENCE):
+        monkeypatch.delenv(name, raising=False)
 
 
 class _CostAgent(BaseAgent):

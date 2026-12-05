@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.types import Bid, Contract, ContractConstraints, NoBidReason
@@ -227,7 +228,8 @@ def test_wildcard_agent_losing_even_if_it_reports_full_capability():
 def test_bid_keeps_self_reported_capability_for_review():
     '''Bid 是 Agent 的原始出价证据，不做改写；仲裁分另存。'''
     agent = _BidAgent('a1', ['code'], capability=0.42)
-    auctioneer = Auctioneer()
+    # 显式给权重：权重若来自 .env，这条断言会随机器变化（W8 一改 .env 就红）。
+    auctioneer = Auctioneer(ScoringWeights())
     contract = make_contract('code')
 
     res = auctioneer.auction(contract, [agent])
