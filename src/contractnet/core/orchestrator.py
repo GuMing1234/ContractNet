@@ -23,6 +23,7 @@ from contractnet.core.types import (
     TaskDAG,
     TaskStatus,
 )
+from contractnet.observability import get_tracer
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,15 @@ class Orchestrator:
 
     # ──────────────────────────────────────────
     def _run_one(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
+        '''跑一个任务，外面套一层 `task.run` span（W3 的接线示例，§5.10）。
+
+        只是把原来的函数体包起来，行为与 `_run_one_body` 完全一致。
+        拆成两个方法是为了让 diff 只有几行 —— 直接缩进 40 行既难看又容易缩错。
+        '''
+        with get_tracer().span('task.run', task_id=task.task_id):
+            return self._run_one_body(task, dag, relaxed)
+
+    def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
         '''跑一个任务：造契约 → 竞标 → 执行 → 门控 → 归档/重试。'''
         contract = self._make_contract(task, relax=task.task_id in relaxed)
 
