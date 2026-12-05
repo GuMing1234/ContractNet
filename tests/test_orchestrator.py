@@ -11,8 +11,11 @@ import contractnet.core.orchestrator as orchestrator_module
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.types import (
+    Artifact,
     AuctionResult,
+    Bid,
     NoBidReason,
+    QualityResult,
     RelaxHint,
     Task,
     TaskDAG,
@@ -164,3 +167,79 @@ def test_make_contract_relax_only_scales_resources():
     assert wide.constraints.quality_threshold == plain.constraints.quality_threshold, (
         'quality_threshold 是及格线，任何情况下都不许放宽'
     )
+
+
+# ──────────────────────────────────────────────
+# 执行 / 门控抛异常：只影响本任务，不得拖垮整个 run（§4.6）
+#
+# 2026-12-04 的真实故障：agent.execute 内 LLM 调用重试耗尽后抛 LLMError，
+# _run_one 没有 try/except，异常一路冒到 run()，已完成的成果物一起丢失。
+# 表现为「第一个任务成功、最后什么都没交」。
+# ──────────────────────────────────────────────
+class _WinnerAuctioneer:
+    '''固定把契约判给第一个 Agent，用来隔离 _run_one 的异常分支。'''
+
+    def auction(self, contract, agents):  # noqa: ANN001 - 测试替身
+        winner = Bid(
+            contract_id=contract.contract_id,
+            agent_id=agents[0].agent_id,
+            capability=0.9,
+            estimated_cost=100,
+            confidence=0.8,
+        )
+        return AuctionResult(contract_id=contract.contract_id, winner=winner)
+
+
+class _RaiseAgent:
+    agent_id = 'boom'
+    name = 'Boom'
+    task_types = ['code']
+    is_busy = False
+
+    def execute(self, contract):  # noqa: ANN001, ARG002
+        raise RuntimeError('模型超时（模拟）')
+
+
+class _OkAgent:
+    agent_id = 'ok'
+    name = 'Ok'
+    task_types = ['code']
+    is_busy = False
+
+    def execute(self, contract):  # noqa: ANN001
+        return Artifact(task_id=contract.task_id, content='做完了', artifact_type='text')
+
+
+class _PassGate:
+    def review(self, artifact, contract):  # noqa: ANN001, ARG002
+        return QualityResult(passed=True, score=None)
+
+
+class _RaiseGate:
+    def review(self, artifact, contract):  # noqa: ANN001, ARG002
+        raise RuntimeError('裁判不可用（模拟）')
+
+
+def _pending_dag() -> tuple[TaskDAG, Task]:
+    task = Task(description='随便一句描述')
+    dag = TaskDAG(goal='g')
+    dag.add(task)
+    return dag, task
+
+
+def test_execute_exception_marks_task_failed():
+    orch = Orchestrator(planner=None, auctioneer=_WinnerAuctioneer(), quality_gate=_PassGate())
+    orch.register(_RaiseAgent())
+    dag, task = _pending_dag()
+
+    assert orch._run_one(task, dag, set()) is None
+    assert dag.tasks[task.task_id].status is TaskStatus.FAILED
+
+
+def test_review_exception_marks_task_failed():
+    orch = Orchestrator(planner=None, auctioneer=_WinnerAuctioneer(), quality_gate=_RaiseGate())
+    orch.register(_OkAgent())
+    dag, task = _pending_dag()
+
+    assert orch._run_one(task, dag, set()) is None
+    assert dag.tasks[task.task_id].status is TaskStatus.FAILED

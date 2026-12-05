@@ -61,7 +61,7 @@ class LLMGateway:
         record_path: str | Path | None = None,
         replay_path: str | Path | None = None,
         module: str = "default",
-        timeout: float | None = 30.0,
+        timeout: float | None = None,
         session_id: str | None = None,
     ) -> None:
         load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
@@ -78,7 +78,12 @@ class LLMGateway:
         self.record_path = Path(record_path) if record_path else None
         self.replay_path = Path(replay_path) if replay_path else None
         self.module = module
-        self.timeout = timeout
+        # 超时：默认 120s。长输出（整段代码 / 文档）实测 30~50s，30s 会把正常响应判成超时。
+        # 可用 CONTRACTNET_TIMEOUT 覆盖；设 0 或负数表示不设超时（交给 SDK）。
+        # 回退到旧行为：CONTRACTNET_TIMEOUT=30
+        if timeout is None:
+            timeout = float(os.environ.get("CONTRACTNET_TIMEOUT", "120") or 120)
+        self.timeout = timeout if timeout > 0 else None
 
         self._cache: dict[str, Any] = {}
         self._replay: dict[str, Any] = self._load_replay()
@@ -159,6 +164,9 @@ class LLMGateway:
             }
             if self.timeout is not None:
                 kwargs["timeout"] = self.timeout
+            # SDK 自带重试会和网关重试叠加（默认 2 次 × 网关 4 次 = 同一请求最多 12 次 HTTP），
+            # 由网关统一负责重试。回退到旧行为：CONTRACTNET_SDK_RETRIES=2
+            kwargs["max_retries"] = int(os.environ.get("CONTRACTNET_SDK_RETRIES", "0") or 0)
             self._client = OpenAI(**kwargs)
         return self._client
 
@@ -189,7 +197,11 @@ class LLMGateway:
                     break
                 delay = self.base_delay * (2**attempt)
                 logger.warning(
-                    "LLM 调用失败（第 %s 次），%.2fs 后重试: %s", attempt + 1, delay, exc
+                    "LLM 调用失败（attempt %d/%d）%s: %s",
+                    attempt + 1,
+                    self.max_retries + 1,
+                    type(exc).__name__,
+                    exc,
                 )
                 if delay:
                     time.sleep(delay)

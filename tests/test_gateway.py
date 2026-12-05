@@ -182,10 +182,11 @@ def test_type_error_is_not_retried():
 
 
 def test_default_timeout_is_sent():
+    '''默认 120s：长输出实测 30~50s，30s 会把正常响应判成超时（2026-12-04）。'''
     client = FakeClient([_Response("hi")])
     gw = make_gateway(client)
     gw.complete("x")
-    assert client.completions.calls[0]["timeout"] == 30.0
+    assert client.completions.calls[0]["timeout"] == 120.0
 
 
 def test_timeout_can_be_overridden_by_opts():
@@ -379,3 +380,48 @@ def test_session_id_can_come_from_env(monkeypatch):
 
     assert gw.session_id == "env-session"
     assert client.completions.calls[0]["extra_headers"]["x-opencode-session"] == "env-session"
+
+
+# ──────────────────────────────────────────────
+# 超时与重试层数（2026-12-04 真跑故障后补）
+#
+# 故障：默认 timeout=30s，而整段代码/文档的输出实测要 30~50s；
+# 加上 OpenAI SDK 自带 max_retries=2 与网关 max_retries=3 叠加，
+# 同一请求最多发 12 次 HTTP，单任务可卡 6 分钟。
+# ──────────────────────────────────────────────
+def test_default_timeout_is_120(monkeypatch):
+    monkeypatch.delenv('CONTRACTNET_TIMEOUT', raising=False)
+    gw = LLMGateway(api_key='k', base_url='https://example.com/v1', model='m')
+    assert gw.timeout == 120
+
+
+def test_timeout_can_be_overridden_by_env(monkeypatch):
+    '''回退到旧行为：CONTRACTNET_TIMEOUT=30。'''
+    monkeypatch.setenv('CONTRACTNET_TIMEOUT', '30')
+    gw = LLMGateway(api_key='k', base_url='https://example.com/v1', model='m')
+    assert gw.timeout == 30
+
+
+def test_non_positive_timeout_means_no_timeout(monkeypatch):
+    monkeypatch.setenv('CONTRACTNET_TIMEOUT', '0')
+    gw = LLMGateway(api_key='k', base_url='https://example.com/v1', model='m')
+    assert gw.timeout is None
+
+
+def test_client_disables_sdk_retries(monkeypatch):
+    captured: dict = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            captured.update(kwargs)
+
+    import openai
+
+    monkeypatch.setattr(openai, 'OpenAI', _FakeOpenAI)
+    monkeypatch.delenv('CONTRACTNET_SDK_RETRIES', raising=False)
+
+    gw = LLMGateway(api_key='k', base_url='https://example.com/v1', model='m')
+    gw._client_or_create()
+
+    assert captured['max_retries'] == 0, 'SDK 自带重试必须关闭，否则与网关重试叠加'
+    assert captured['timeout'] == 120
