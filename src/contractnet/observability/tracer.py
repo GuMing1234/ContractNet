@@ -49,3 +49,38 @@ class Tracer:
         TODO(W8): 接入 eval/metrics.py 的指标采集与导出。
         '''
         raise NotImplementedError('W8 实现')
+
+
+# ──────────────────────────────────────────────
+# 进程内共享实例
+#
+# W3 定的注入方式：全局单例，不走构造参数注入。
+# 理由：验收要求「别人加一行 span、不改签名」；构造注入要给
+# Orchestrator / Planner / Agent / Auctioneer / QualityGate
+# 各加一个 tracer 参数，那是 5 处 §6 冻结签名，每次都要走 RFC。
+# 代价是全局状态，所以配一个 reset_tracer() 给测试隔离。
+_TRACER: Tracer | None = None
+
+
+def get_tracer() -> Tracer:
+    '''取进程内共享的 tracer，第一次调用时创建。
+
+    用法（别人照抄这两行就够了）：
+
+        from contractnet.observability import get_tracer
+        with get_tracer().span('task.run', task_id=task.task_id):
+            ...
+    '''
+    global _TRACER
+    if _TRACER is None:
+        _TRACER = Tracer()
+    return _TRACER
+
+
+def reset_tracer() -> None:
+    '''丢弃共享实例，下次 get_tracer() 会新建一个（测试用）。
+
+    不 reset 的话，多个测试共用一个 trace_id，输出会串在一起，排查时分不清。
+    '''
+    global _TRACER
+    _TRACER = None
