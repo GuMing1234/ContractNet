@@ -110,3 +110,70 @@ def test_run_prints_fallback_mode(monkeypatch):
 
     assert result.exit_code == 0
     assert '模式：降级假实现（配置不全）' in result.output
+
+
+# ──────────────────────────────────────────────
+# 评分权重配错时：零成本路径不受影响，真实路径给人话
+# ──────────────────────────────────────────────
+def _set_invalid_weights(monkeypatch) -> None:
+    '''0.2 + 0.6 + 0.3 = 1.1 —— 「调参忘了和为 1」的典型手误。'''
+    monkeypatch.setenv('CONTRACTNET_W_CAPABILITY', '0.2')
+    monkeypatch.setenv('CONTRACTNET_W_COST', '0.6')
+    monkeypatch.setenv('CONTRACTNET_W_CONFIDENCE', '0.3')
+
+
+def test_offline_build_uses_default_weights_when_env_is_broken(tmp_path, monkeypatch):
+    '''--offline 不该读 .env 权重，否则配置一错连演示都跑不起来。'''
+    monkeypatch.chdir(tmp_path)
+    _set_invalid_weights(monkeypatch)
+
+    orch = cli.build_orchestrator(use_llm=False)
+
+    assert (orch.auctioneer.weights.capability, orch.auctioneer.weights.cost) == (0.5, 0.2)
+
+
+def test_info_command_survives_invalid_weights(tmp_path, monkeypatch):
+    '''info 跟评分权重毫无关系，不该被配错挡住。'''
+    monkeypatch.chdir(tmp_path)
+    _set_invalid_weights(monkeypatch)
+
+    result = CliRunner().invoke(cli.main, ['info'])
+
+    assert result.exit_code == 0
+    assert 'agent_coder' in result.output
+
+
+def test_run_offline_survives_invalid_weights(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _set_invalid_weights(monkeypatch)
+
+    result = CliRunner().invoke(cli.main, ['run', '--offline', '写一个 hello world'])
+
+    assert result.exit_code == 0
+    assert '模式：离线假实现' in result.output
+
+
+def test_real_mode_reports_human_error_instead_of_traceback(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _clear_llm_env(monkeypatch)
+    _set_invalid_weights(monkeypatch)
+
+    result = CliRunner().invoke(cli.main, ['run', '写点什么'])
+
+    combined = result.output + result.stderr
+    assert result.exit_code == 1
+    assert '配置错误' in combined
+    assert 'CONTRACTNET_W_' in combined
+    assert 'Traceback' not in combined, '不该把 pydantic 堆栈甩给用户'
+
+
+def test_non_numeric_weight_reports_variable_name(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv('CONTRACTNET_W_COST', 'abc')
+
+    result = CliRunner().invoke(cli.main, ['run', '写点什么'])
+
+    combined = result.output + result.stderr
+    assert result.exit_code == 1
+    assert 'CONTRACTNET_W_COST' in combined

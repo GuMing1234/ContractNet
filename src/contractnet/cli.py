@@ -12,7 +12,9 @@ import logging
 import os
 
 import click
+from pydantic import ValidationError
 
+from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
@@ -35,6 +37,35 @@ _AGENT_SPECS = [
     ('agent_reviewer', 'Reviewer', ['review'], ['file_read', 'list_dir']),
     ('agent_general', 'General', ['*'], ['file_read', 'file_write', 'code_run', 'list_dir']),
 ]
+
+
+def _weight_error_hint(exc: ValueError) -> str:
+    '''把 pydantic 的校验错误压成一句人话。'''
+    if isinstance(exc, ValidationError):
+        first = exc.errors()[0]
+        # pydantic 会在自定义消息前加 "Value error, "，这里去掉再给人看。
+        return str(first.get('msg') or exc).removeprefix('Value error, ')
+    return str(exc)
+
+
+def _build_auctioneer(use_llm: bool) -> Auctioneer:
+    '''按模式构造 Auctioneer。
+
+    - 零成本路径（`--offline` / `info` / `quickstart`）显式用默认权重：不调模型的入口
+      不该因为 `.env` 里评分权重配错而崩，否则「5 分钟跑起来」的第一步就撞墙。
+    - 真实路径才读配置；配错时抛一句人话（`click.ClickException` 退出码 1），
+      不把 pydantic 的原始堆栈甩给用户。
+    '''
+    if not use_llm:
+        return Auctioneer(ScoringWeights())
+    try:
+        return Auctioneer()
+    except ValueError as exc:      # pydantic.ValidationError 是 ValueError 的子类
+        raise click.ClickException(
+            f'配置错误：{_weight_error_hint(exc)}。'
+            '请检查 .env 中的 CONTRACTNET_W_CAPABILITY / _W_COST / _W_CONFIDENCE'
+            '（三项之和必须为 1）。'
+        ) from exc
 
 
 def build_orchestrator(use_llm: bool = False) -> Orchestrator:
@@ -60,7 +91,7 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
 
     orch = Orchestrator(
         planner=Planner(llm=planner_llm),
-        auctioneer=Auctioneer(),
+        auctioneer=_build_auctioneer(use_llm),
         quality_gate=QualityGate(judge=judge_llm),
     )
     for agent_id, name, task_types, tools in _AGENT_SPECS:
