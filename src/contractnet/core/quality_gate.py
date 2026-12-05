@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+from typing import TYPE_CHECKING
 
 from jsonschema import ValidationError, validate
 from jsonschema.exceptions import SchemaError
@@ -22,6 +23,9 @@ from contractnet.core.types import (
 )
 from contractnet.llm.gateway import LLMGateway
 
+if TYPE_CHECKING:
+    from contractnet.memory.store import StateStore
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,20 +33,10 @@ class QualityGate:
     def __init__(
         self,
         judge: LLMGateway | None = None,
-        store = None,
-        *,
-        judge_client: LLMGateway | None = None,
+        store: StateStore | None = None,
     ) -> None:
-        # 保留仓库现有的 judge_client 关键字，同时接受 W3 装配使用的 judge。
-        if judge is not None and judge_client is not None:
-            raise ValueError('请只传入 judge 或 judge_client 中的一个。')
-        self.judge_client = judge if judge is not None else judge_client
+        self.judge = judge
         self.store = store
-
-    @property
-    def judge(self) -> LLMGateway | None:
-        '''提供统一的裁判属性，兼容旧的 judge_client 构造关键字。'''
-        return self.judge_client
 
     # W3 实现 L1 和 L2，L3 为 W6 占位
     def review(self, artifact: Artifact, contract: Contract) -> QualityResult:
