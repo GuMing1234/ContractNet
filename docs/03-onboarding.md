@@ -144,8 +144,8 @@ QualityGate    三层校验：格式 → 语义 → 影响
 **Q8** 本项目与 CrewAI / LangGraph 的核心差异？
 <details><summary>答案</summary>现成框架的协作拓扑由人预先定义；本项目让 Agent 通过契约竞标自主决定分工。一句话：它们解决「编排便利性」，本项目解决「协作可靠性」。</details>
 
-**Q9** 为什么不得直接 push `main`？为什么 `except: pass` 一律驳回？
-<details><summary>答案</summary>前者：多人推同一分支会互相覆盖且无法审查。后者：异常被吞后只表现为「结果不对但无从定位」，这类缺陷排查成本最高。</details>
+**Q9** 为什么不得直接 push `main` 或 `dev`？为什么 `except: pass` 一律驳回？
+<details><summary>答案</summary>前者：两个分支都只收 PR，多人推同一分支会互相覆盖且无法审查。后者：异常被吞后只表现为「结果不对但无从定位」，这类缺陷排查成本最高。</details>
 
 **Q10** 自行尝试 40 分钟仍无进展时，应当怎么做？
 <details><summary>答案</summary>按三段式在群内求助：想做什么 / 试了什么 / 当前报错。避免只发「有人在吗」。</details>

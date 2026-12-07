@@ -8,7 +8,7 @@
 
 | #     | 铁律                                    | 理由                                                     |
 | ----- | --------------------------------------- | -------------------------------------------------------- |
-| **1** | 绝不直接 push `main`                    | 多人推同一分支会互相覆盖，且无法审查                     |
+| **1** | 绝不直接 push `main` 或 `dev`            | 两个分支都只收 PR；多人推同一分支会互相覆盖，且无法审查   |
 | **2** | 跨模块只传 Pydantic 对象，禁止传 `dict` | `dict` 的键拼错不报错，到别的模块才暴露                  |
 | **3** | 禁止 `except: pass`                     | 吞掉异常后，只会看到「结果不对但无从定位」               |
 | **4** | 改 `core/types.py` 之前先在群里声明     | 它是全组共用契约，单人改动会导致全组失效                 |
@@ -20,18 +20,30 @@
 ## 二、日常流程
 
 ```bash
-git checkout main && git pull          # 开工前
-git checkout -b feat/模块-简述          # 建分支
+git fetch upstream                                   # 开工前
+git checkout -b feat/模块-简述 upstream/dev           # 从 dev 建分支，不是从 main
 # …… 编码 ……
-git status && git diff                 # 自查
+git status && git diff                               # 自查
 git add -A
 git commit -m "feat(planner): 用 LLM 替换写死的分解模板"
-git push -u origin feat/模块-简述
-# 打开链接 → 填 PR 模板 → 提交 → 指定 Reviewers
+git push -u origin feat/模块-简述                     # 推到自己的 fork
+# 打开链接 → PR：base = dev，head = 你的账号:feat/xxx → 填 PR 模板 → 指定 Reviewers
 # 等 approve（见 §六 6.1）→ 由副审点 Squash and merge → 删分支
-git checkout main && git pull          # 收尾，同步回本地
+git fetch upstream && git checkout dev && git rebase upstream/dev   # 收尾，同步回本地
 git branch -d feat/模块-简述
 ```
+
+> **负责人（主仓 owner）不 fork 自己**：把上面所有 `upstream` 换成 `origin`，其余完全一样——
+> 直接在主仓开分支，PR 同样提到 `dev`，同样由副审 approve 并合并。
+
+### 分支模型
+
+| 分支   | 谁往里合                       | 什么时候                                       |
+| ------ | ------------------------------ | ---------------------------------------------- |
+| `dev`  | 所有日常 PR（base = `dev`）    | 随时，由副审 Squash 合并                       |
+| `main` | 只从 `dev` 合                  | 周日组会前一次：负责人开 `dev → main` 的 PR，副审合 |
+
+> `main` 是对外分支，不接受日常 PR。PR 的 base 选成 `main` 一律改回 `dev`；改不了就关掉重开。
 
 ### 救急命令
 
@@ -39,14 +51,16 @@ git branch -d feat/模块-简述
 | ------------------ | ---------------------------------------------------------------------- |
 | 撤销未提交改动     | `git restore .`                                                        |
 | 撤销提交但保留改动 | `git reset --soft HEAD~1`                                              |
-| 分支落后           | `git checkout main && git pull && git checkout 分支 && git merge main` |
+| 分支落后           | `git fetch upstream && git rebase upstream/dev`（已提 PR 的先在 PR 里说一声） |
+| 看别人的 PR        | `git fetch upstream pull/52/head:pr52 && git checkout pr52`（`52` 是主仓 PR 编号；`origin` 是自己的 fork，拉不到主仓 PR） |
+| 把 `main` 的更新同步进 `dev` | 负责人从 `main` 拉一个分支，提 PR 到 `dev`（`dev` 有保护，不能直接推） |
 
 ### 三条禁令
 
 ```bash
-git push -f            ❌ 会覆盖他人提交
-git reset --hard       ❌ 改动不可恢复
-直接在 main 上 commit   ❌ 违反铁律 1
+git push -f                   ❌ 会覆盖他人提交
+git reset --hard              ❌ 改动不可恢复
+直接在 main / dev 上 commit   ❌ 违反铁律 1
 ```
 
 ---
@@ -120,12 +134,14 @@ git config --global user.email "数字ID+GitHub用户名@users.noreply.github.co
 - **≤ 400 行、≤ 3 天**，超过则拆分
 - 一个 PR 只做一件事
 - 描述必须包含「怎么验证」，且作者本人已按其执行过
+- 一条分支只放自己的提交，不要把别人的分支 `pull` 进来
+- 提了 PR 之后**不要随手 rebase**（reviewer 看到的 diff 会一直变）；确实要 rebase，先在 PR 里说一声
 
 ### 6.1 副审（Reviewer）
 
 **现任副审：夏传祥（R4，`123xcx321`）**，持有仓库 **Write** 权限——审批与合并只需要 Write，**不需要 Admin**（个人仓库也无法给他人 Admin 角色）。
 
-**为什么需要副审**：`main` 开了分支保护，但**仓库管理员默认可以绕过保护**。要让人相信「规则对负责人也生效」，唯一的办法是把合并的判断权交出去。
+**为什么需要副审**：`main` 与 `dev` 都开了保护，但**仓库管理员默认可以绕过保护**。要让人相信「规则对负责人也生效」，唯一的办法是把合并的判断权交出去。
 
 | 副审审什么                           | 副审不审什么                         |
 | ------------------------------------ | ------------------------------------ |
@@ -146,13 +162,14 @@ git config --global user.email "数字ID+GitHub用户名@users.noreply.github.co
 
 ### 6.2 合并方式
 
-| 项       | 规定                                                        |
-| -------- | ----------------------------------------------------------- |
-| 合并按钮 | **Squash and merge**（保持 main 一条线，一个 PR 一个提交）  |
-| 谁点合并 | 有 Approve 记录之后**由副审点**；负责人不点自己 PR 的 Merge |
-| 合并后   | 删掉该分支（网页上 `Delete branch`），本地 `git branch -d`  |
+| 项         | 规定                                                        |
+| ---------- | ----------------------------------------------------------- |
+| PR 的 base | 日常一律 `dev`；`main` 只收 `dev → main` 的 PR（周日组会前一次） |
+| 合并按钮   | **Squash and merge**（保持 `dev` 一条线，一个 PR 一个提交）  |
+| 谁点合并   | 有 Approve 记录之后**由副审点**；负责人不点自己 PR 的 Merge |
+| 合并后     | 主仓的 head 分支自动删除；fork 里那条自己删（`git push origin --delete feat/xxx`），本地 `git branch -d` |
 
-### 6.3 `main` 的保护设置（用 Rulesets，不用 Branch protection）
+### 6.3 `main` 与 `dev` 的保护设置（用 Rulesets，不用 Branch protection）
 
 **为什么用 Rulesets**：旧的 Branch protection 规则里，仓库管理员默认可以绕过；而 Rulesets 的 bypass 权限是**显式授予**的——**Bypass list 留空，连管理员也绕不过**。这是「规则对负责人也生效」唯一不依赖自觉的做法。
 
@@ -160,15 +177,15 @@ git config --global user.email "数字ID+GitHub用户名@users.noreply.github.co
 |---|---|
 | 位置 | `Settings → Rulesets → New branch ruleset` |
 | Enforcement | Active |
-| Target | Include default branch |
+| Target | Include default branch（`main`）+ 另建一条规则 Include `dev` |
 | **Bypass list** | **留空**（一个都不要加，含 Repository admin） |
 | Require a pull request before merging | ✅ Required approvals = **1** |
 | Dismiss stale pull request approvals | ✅（推送新提交后旧 approve 失效） |
 | Block force pushes / Restrict deletions | ✅ |
 
-**生效后必然的结果**：负责人也不能直接 `git push` 到 `main`（报 `GH006`）；且 GitHub 不允许 approve 自己的 PR，所以负责人的 PR **必然**要等副审。
+**生效后必然的结果**：负责人也不能直接 `git push` 到 `main` 或 `dev`（报 `GH013`）；且 GitHub 不允许 approve 自己的 PR，所以负责人的 PR **必然**要等副审。
 
-> **设置完必须实测**：在 `main` 上改一行直接 push，**被拒绝才算生效**。
+> **设置完必须实测**：在 `dev` 上改一行直接 push，**被拒绝才算生效**（`main` 同理）。
 > Rulesets 的拒绝码是 **GH013**（`Repository rule violations found` + 「Changes must be made through a pull request」）；旧的 Branch protection 才是 GH006。看到哪个都不算错，关键是**推不上去**。
 >
 > ⚠️ **撤销测试提交时务必小心**：
@@ -176,7 +193,7 @@ git config --global user.email "数字ID+GitHub用户名@users.noreply.github.co
 > - 撤销用 `git reset --soft HEAD~1` + `git checkout HEAD -- README.md`，**不要用 `git reset --hard`**——它会把混进来的真实改动一起删掉（本项目已踩过一次，改动一度全部丢失）。
 >
 > ```bash
-> git checkout main && git pull
+> git checkout dev && git pull
 > echo "test" >> README.md
 > git add README.md && git commit -m "test: 验证保护"
 > git push                                   # 预期被拒：GH013
@@ -203,7 +220,7 @@ git config --global user.email "数字ID+GitHub用户名@users.noreply.github.co
 | 第一行 | 全仓库的 code owner = 负责人 + 副审 |
 | 第二行 | **CODEOWNERS 自身也归这两人**，防止有人改本文件放宽审批 |
 
-**开启位置**：`Rulesets → 编辑 main 规则 → Require a pull request before merging → Additional settings → ✅ Require review from Code Owners`
+**开启位置**：`Rulesets → 编辑规则（main 与 dev 各一条）→ Require a pull request before merging → Additional settings → ✅ Require review from Code Owners`
 
 **生效后的结果**：
 
@@ -215,7 +232,7 @@ git config --global user.email "数字ID+GitHub用户名@users.noreply.github.co
 
 > 其余成员的 approve **不计数**：PR 会停在 `Waiting for code owners review`，合并按钮保持灰色。他们仍然可以评论、提修改意见。
 > 官方说明：code owner 必须对该仓库有 **write** 权限，否则该行不生效。
-> **CODEOWNERS 必须在 `main` 上存在才起作用**——所以顺序是：先合并本文件，再去开规则。
+> **CODEOWNERS 必须在 base 分支上存在才起作用**——日常 PR 的 base 是 `dev`，所以 `dev` 上也要有这份文件（从 `main` 同步即可带上）。顺序是：先让文件进 `dev` / `main`，再去开规则。
 
 ---
 

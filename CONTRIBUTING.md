@@ -8,7 +8,7 @@
 
 | # | 铁律 |
 |---|---|
-| **1** | 绝不直接 push `main` |
+| **1** | 绝不直接 push `main` 或 `dev` |
 | **2** | 跨模块只传 Pydantic 对象，禁止传 `dict` |
 | **3** | 禁止 `except: pass` |
 | **4** | 改 `core/types.py` 前先在群里声明 |
@@ -16,6 +16,20 @@
 | **6** | 不得整段复制参考实现 |
 
 违反上述任一条，PR 将被驳回。
+
+---
+
+## 分支模型（fork + dev）
+
+| 分支   | 谁往里合                    | 什么时候                                     |
+| ------ | --------------------------- | -------------------------------------------- |
+| `dev`  | 所有日常 PR（base = `dev`） | 随时，由副审 Squash 合并                     |
+| `main` | 只从 `dev` 合               | 周日组会前一次：负责人开 `dev → main` 的 PR  |
+
+- **成员**：fork 主仓 → 在自己 fork 里开分支 → PR 提到主仓 `dev`
+- **负责人（主仓 owner）**：不 fork，直接在主仓开分支 → PR 提到 `dev`
+- 开工前：`git fetch upstream && git checkout -b feat/xxx upstream/dev`
+- PR 的 base 选成 `main` 一律改回 `dev`；改不了就关掉重开
 
 ---
 
