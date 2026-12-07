@@ -13,8 +13,10 @@
 ## 5 分钟跑起来
 
 ```powershell
-git clone https://github.com/GuMing1234/ContractNet.git
+# 协作成员：先 Fork，再 clone 自己的 fork（见 docs/01-setup.md）
+git clone https://github.com/你的账号/ContractNet.git
 cd ContractNet
+git remote add upstream https://github.com/GuMing1234/ContractNet.git
 pip install -e ".[dev]"
 
 python -m pytest -q                    # 测试
