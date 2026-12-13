@@ -22,6 +22,7 @@ from contractnet.core.types import (
     Artifact,
     AuctionResult,
     Bid,
+    NoBidReason,
     QualityResult,
     Task,
     TaskDAG,
@@ -110,6 +111,9 @@ class _TrackingAgent:
         self.current = 0
         self.peak = 0
         self.entered = threading.Event()
+
+    def set_busy(self, busy: bool) -> None:
+        self.is_busy = busy
 
     def execute(self, contract):  # noqa: ANN001 - 测试替身
         with self._lock:
@@ -202,3 +206,72 @@ def test_cancel_stops_tasks_that_have_not_started():
 
     assert not runner.is_alive(), 'run() 应在 cancel() 后退出'
     assert agent.calls == 1, f'cancel 后未开始的任务不应执行，实际执行 {agent.calls} 次'
+
+
+# ──────────────────────────────────────────────
+# W4：Agent 互斥（ADR-10）
+# ──────────────────────────────────────────────
+class _BusyAwareAuctioneer:
+    '''和真 Auctioneer 一样在竞标阶段过滤 busy 的 Agent。'''
+
+    def auction(self, contract, agents):  # noqa: ANN001 - 测试替身
+        idle = [a for a in agents if not a.is_busy]
+        if not idle:
+            return AuctionResult(contract_id=contract.contract_id, reason=NoBidReason.ALL_BUSY)
+        winner = Bid(
+            contract_id=contract.contract_id,
+            agent_id=idle[0].agent_id,
+            capability=0.9,
+            estimated_cost=100,
+            confidence=0.8,
+        )
+        return AuctionResult(contract_id=contract.contract_id, winner=winner)
+
+
+def test_same_agent_never_runs_two_tasks_at_once():
+    '''ADR-10：同一 Agent 同时只能跑一个 Task，busy 的在竞标阶段就被过滤。'''
+    agent = _TrackingAgent(sleep_seconds=0.1)
+    orch = Orchestrator(
+        planner=_FlatPlanner(3),
+        auctioneer=_BusyAwareAuctioneer(),
+        quality_gate=_PassGate(),
+        max_concurrent=3,
+    )
+    orch.register(agent)
+
+    result = orch.run('g')
+
+    assert result.success is True, '等空闲后应能接上，不能死锁'
+    assert len(result.artifacts) == 3
+    assert agent.peak == 1, f'同一 Agent 不应并行跑两个任务，实际峰值 {agent.peak}'
+
+
+def test_busy_is_released_when_execute_raises():
+    '''execute 抛异常时也必须释放 busy，否则该 Agent 会永久不可用。'''
+
+    class _BoomAgent:
+        agent_id = 'agent_boom'
+        name = 'Boom'
+        task_types = ['code']
+
+        def __init__(self) -> None:
+            self.is_busy = False
+
+        def set_busy(self, busy: bool) -> None:
+            self.is_busy = busy
+
+        def execute(self, contract):  # noqa: ANN001, ARG002 - 测试替身
+            raise RuntimeError('模型超时（模拟）')
+
+    agent = _BoomAgent()
+    orch = Orchestrator(
+        planner=_FlatPlanner(1),
+        auctioneer=_BusyAwareAuctioneer(),
+        quality_gate=_PassGate(),
+    )
+    orch.register(agent)
+
+    result = orch.run('g')
+
+    assert result.success is False
+    assert agent.is_busy is False, '异常路径也必须释放 busy'

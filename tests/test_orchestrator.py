@@ -196,6 +196,9 @@ class _RaiseAgent:
     task_types = ['code']
     is_busy = False
 
+    def set_busy(self, busy: bool) -> None:  # noqa: ANN001 - 测试替身
+        self.is_busy = busy
+
     def execute(self, contract):  # noqa: ANN001, ARG002
         raise RuntimeError('模型超时（模拟）')
 
@@ -205,6 +208,9 @@ class _OkAgent:
     name = 'Ok'
     task_types = ['code']
     is_busy = False
+
+    def set_busy(self, busy: bool) -> None:  # noqa: ANN001 - 测试替身
+        self.is_busy = busy
 
     def execute(self, contract):  # noqa: ANN001
         return Artifact(task_id=contract.task_id, content='做完了', artifact_type='text')

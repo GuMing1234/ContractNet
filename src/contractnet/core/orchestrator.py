@@ -69,6 +69,8 @@ class Orchestrator:
         self._timed_out: set[str] = set() # 已判定超时的 task_id，其后续状态写入一律忽略
         self._task_timeout = DEFAULT_TASK_TIMEOUT_SECONDS
         self._cancel_event = threading.Event()
+        # 竞标与置 busy 是一个临界区：否则两个线程会同时把同一个 Agent 授标（TOCTOU）。
+        self._award_lock = threading.Lock()
 
     def register(self, agent) -> None:
         self._agents.append(agent)
@@ -273,25 +275,34 @@ class Orchestrator:
         contract = self._make_contract(task, relax=relax)
 
         self._set_status(dag, task.task_id, TaskStatus.BIDDING)
-        award = self.auctioneer.auction(contract, self._agents)
-        if award.winner is None:
+        # 竞标与置 busy 必须是一个临界区：ADR-10 要求 busy 的 Agent 在竞标阶段就被过滤掉，
+        # 不加锁的话两个线程会同时把同一个 Agent 授标（TOCTOU）。
+        with self._award_lock:
+            award = self.auctioneer.auction(contract, self._agents)
+            agent = None
+            if award.winner is not None:
+                agent = next(a for a in self._agents if a.agent_id == award.winner.agent_id)
+                agent.set_busy(True)       # submit 之前置 busy；唯一写方是 Orchestrator
+        if agent is None:
             self._handle_no_bid(task, dag, award, relaxed)
             return None
 
         with self._lock:
             relaxed.discard(task.task_id)          # 中标后清掉放宽标记，后续重试重新计算
             self._busy_since.pop(task.task_id, None)   # 中标后清掉等空闲计时，避免后续重试提前超限
-        agent = next(a for a in self._agents if a.agent_id == award.winner.agent_id)
         self._set_status(dag, task.task_id, TaskStatus.RUNNING)
         with self._lock:
             self._dispatched = True
-        # TODO(R4/W4): A3 落地时，这里必须在 submit 之前 agent.set_busy(True)（ADR-10）
         try:
             artifact = agent.execute(contract)
         except Exception:                  # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
             logger.exception('任务 %s 执行异常，置 FAILED', task.task_id)
             self._set_status(dag, task.task_id, TaskStatus.FAILED)
             return None
+        finally:
+            # execute 返回即释放（§5.12 busy_agent_ids 口径）。
+            # 超时任务不会走到这里 —— 线程还在跑，busy 必须等它真的返回才释放。
+            agent.set_busy(False)
 
         self._set_status(dag, task.task_id, TaskStatus.REVIEWING)
         try:
