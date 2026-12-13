@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 
 from contractnet.core.auctioneer import RELAX_FACTOR
 from contractnet.core.types import (
@@ -28,7 +30,6 @@ from contractnet.observability import get_tracer
 logger = logging.getLogger(__name__)
 
 # 并发参数（§2.5）：默认值与设计文档保持一致。
-# W4 落地线程池时才真正使用；本期只做常量化与测试（TASKS 2.5）。
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_TASK_TIMEOUT_SECONDS = 180
 DEFAULT_TASK_STEPS = 15          # 与 Contract.deadline_steps 的默认值一致
@@ -61,6 +62,10 @@ class Orchestrator:
         self._dispatched = False          # 本轮是否真的派发过任务（决定要不要退避）
         self._busy_since: dict[str, float] = {}   # task_id → 首次等空闲的 monotonic 时间
         self._stalled = False             # 等空闲超限后置 True，主循环退出并返回部分结果
+        # 并发后这些状态会被多个 worker 线程同时读写，统一走一把锁。
+        # 锁只包状态读写，不包 auction / execute / review，否则并发会退化成串行。
+        self._lock = threading.Lock()
+        self._inflight: set[str] = set()  # 已 submit 未回收的 task_id，防止同一任务被重复派发
 
     def register(self, agent) -> None:
         self._agents.append(agent)
@@ -80,46 +85,91 @@ class Orchestrator:
         raise NotImplementedError('W7 实现')
 
     def run(self, goal: str) -> RunResult:
-        '''主循环。
+        '''主循环：把就绪任务提交给线程池，任一完成就回收并重新派发。
 
-        TODO(W4): 换成并发执行（当前是串行，够 W1 用）。
-                  注意 Gate 的校验如果是调 LLM，就不能在主循环里同步跑，
-                  否则一个 Gate 卡 2 秒，全系统都停着。
+        ⚠️ Gate 的校验在 worker 线程里跑，一个 Gate 卡住不会停住主循环。
+        ⚠️ 共享状态（dag / relaxed / _busy_since / _dispatched / _stalled / _inflight）
+           全部走 `self._lock`；锁只包状态读写，不包 auction / execute / review。
         '''
         dag = self.planner.plan(goal)
         logger.info('目标已分解为 %d 个子任务', len(dag.tasks))
 
         produced: list[Artifact] = []
         relaxed: set[str] = set()      # 无人竞标只放宽重发一次（§3.3）；不写 Task 字段
-        self._stalled = False
-        self._busy_since.clear()
-
-        while not dag.all_terminal():
-            ready = dag.ready_tasks()
-            if not ready:
-                logger.warning('没有可执行的任务，但图未完成 —— 检查是否卡死')
-                break
-
+        with self._lock:
+            self._stalled = False
             self._dispatched = False
-            for task in ready:
-                artifact = self._run_one(task, dag, relaxed)
-                if artifact is not None:
-                    produced.append(artifact)
-                if self._stalled:
+            self._busy_since.clear()
+            self._inflight.clear()
+
+        pool = ThreadPoolExecutor(max_workers=self.max_concurrent)
+        pending: dict[Future, Task] = {}
+        try:
+            while not self._all_terminal(dag):
+                with self._lock:
+                    self._dispatched = False
+                    ready = [t for t in dag.ready_tasks() if t.task_id not in self._inflight]
+
+                if not ready and not pending:
+                    logger.warning('没有可执行的任务，但图未完成 —— 检查是否卡死')
                     break
 
-            if self._stalled:
-                logger.error(
-                    '调度停滞：任务等待空闲超过 %.0fs，主循环退出（未伪造终态）',
-                    MAX_BUSY_WAIT_SECONDS,
-                )
-                break
+                for task in ready:
+                    future = pool.submit(self._run_one, task, dag, relaxed)
+                    pending[future] = task
+                    with self._lock:
+                        self._inflight.add(task.task_id)
 
-            if not self._dispatched:
-                # 本轮全在等（全忙 / 全被挡）：必须退避，否则这些 PENDING 任务会在
-                # 下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
-                # TODO(W4): 换成阻塞等待「任意任务完成」的事件，而不是定长 sleep。
-                time.sleep(RETRY_BACKOFF_SECONDS)
+                if pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        task = pending.pop(future)
+                        with self._lock:
+                            self._inflight.discard(task.task_id)
+                        try:
+                            artifact = future.result()
+                        except CancelledError:
+                            continue
+                        except Exception:              # noqa: BLE001 - 单任务异常不得拖垮整轮
+                            logger.exception('任务 %s 的线程异常退出', task.task_id)
+                            self._fail_quietly(dag, task.task_id)
+                            continue
+                        if artifact is not None:
+                            produced.append(artifact)
+
+                with self._lock:
+                    stalled = self._stalled
+                    dispatched = self._dispatched
+                if stalled:
+                    logger.error(
+                        '调度停滞：任务等待空闲超过 %.0fs，主循环退出（未伪造终态）',
+                        MAX_BUSY_WAIT_SECONDS,
+                    )
+                    break
+
+                if not dispatched and not pending:
+                    # 本轮全在等（全忙 / 全被挡）：必须退避，否则这些 PENDING 任务会在
+                    # 下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
+                    time.sleep(RETRY_BACKOFF_SECONDS)
+
+            # 退出前把还在跑的任务收完：worker 是「先置 DONE 再返回成果物」，
+            # 主循环靠 all_terminal 判断退出，不收就会把已经完成的成果物丢掉。
+            for future in list(pending):
+                task = pending.pop(future)
+                with self._lock:
+                    self._inflight.discard(task.task_id)
+                try:
+                    artifact = future.result()
+                except CancelledError:
+                    continue
+                except Exception:              # noqa: BLE001 - 单任务异常不得拖垮整轮
+                    logger.exception('任务 %s 的线程异常退出', task.task_id)
+                    self._fail_quietly(dag, task.task_id)
+                    continue
+                if artifact is not None:
+                    produced.append(artifact)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         success = all(t.status is TaskStatus.DONE for t in dag.tasks.values())
         return RunResult(
@@ -136,6 +186,26 @@ class Orchestrator:
         )
 
     # ──────────────────────────────────────────
+    def _all_terminal(self, dag: TaskDAG) -> bool:
+        with self._lock:
+            return dag.all_terminal()
+
+    def _set_status(self, dag: TaskDAG, task_id: str, status: TaskStatus) -> None:
+        '''状态转移统一走锁：并发后多个线程会同时改同一张图。'''
+        with self._lock:
+            dag.update_status(task_id, status)
+
+    def _fail_quietly(self, dag: TaskDAG, task_id: str) -> None:
+        '''把任务置 FAILED；转移非法（例如还停在 BIDDING）时只记日志。
+
+        不抛异常：主循环靠「没有就绪任务且没有在跑任务」退出，不会死锁。
+        '''
+        try:
+            self._set_status(dag, task_id, TaskStatus.FAILED)
+        except (KeyError, ValueError):
+            logger.error('任务 %s 当前状态不允许置 FAILED，保持原状', task_id)
+
+    # ──────────────────────────────────────────
     def _run_one(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
         '''跑一个任务，外面套一层 `task.run` span（W3 的接线示例，§5.10）。
 
@@ -147,50 +217,54 @@ class Orchestrator:
 
     def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
         '''跑一个任务：造契约 → 竞标 → 执行 → 门控 → 归档/重试。'''
-        contract = self._make_contract(task, relax=task.task_id in relaxed)
+        with self._lock:
+            relax = task.task_id in relaxed
+        contract = self._make_contract(task, relax=relax)
 
-        dag.update_status(task.task_id, TaskStatus.BIDDING)
+        self._set_status(dag, task.task_id, TaskStatus.BIDDING)
         award = self.auctioneer.auction(contract, self._agents)
         if award.winner is None:
             self._handle_no_bid(task, dag, award, relaxed)
             return None
 
-        relaxed.discard(task.task_id)          # 中标后清掉放宽标记，后续重试重新计算
-        self._busy_since.pop(task.task_id, None)   # 中标后清掉等空闲计时，避免后续重试提前超限
+        with self._lock:
+            relaxed.discard(task.task_id)          # 中标后清掉放宽标记，后续重试重新计算
+            self._busy_since.pop(task.task_id, None)   # 中标后清掉等空闲计时，避免后续重试提前超限
         agent = next(a for a in self._agents if a.agent_id == award.winner.agent_id)
-        dag.update_status(task.task_id, TaskStatus.RUNNING)
-        self._dispatched = True
-        # TODO(R4/W4): 线程池落地后，这里必须在 submit 之前 agent.set_busy(True)（ADR-10）
+        self._set_status(dag, task.task_id, TaskStatus.RUNNING)
+        with self._lock:
+            self._dispatched = True
+        # TODO(R4/W4): A3 落地时，这里必须在 submit 之前 agent.set_busy(True)（ADR-10）
         try:
             artifact = agent.execute(contract)
         except Exception:                  # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
             logger.exception('任务 %s 执行异常，置 FAILED', task.task_id)
-            dag.update_status(task.task_id, TaskStatus.FAILED)
+            self._set_status(dag, task.task_id, TaskStatus.FAILED)
             return None
 
-        dag.update_status(task.task_id, TaskStatus.REVIEWING)
+        self._set_status(dag, task.task_id, TaskStatus.REVIEWING)
         try:
             result = self.quality_gate.review(artifact, contract)
         except Exception:                  # noqa: BLE001 - §4.6：门控异常同样只影响本任务
             logger.exception('任务 %s 门控异常，置 FAILED', task.task_id)
-            dag.update_status(task.task_id, TaskStatus.FAILED)
+            self._set_status(dag, task.task_id, TaskStatus.FAILED)
             return None
 
         if result.passed:
             artifact.quality = result.score
             task.output_artifact_id = artifact.artifact_id
-            dag.update_status(task.task_id, TaskStatus.DONE)
+            self._set_status(dag, task.task_id, TaskStatus.DONE)
             logger.info('任务 %s 完成（%s）', task.task_id, agent.name)
             return artifact
 
         # 不通过 → 重试，额度耗尽则重规划
         task.retry_count += 1
         if task.retry_count < task.max_retries:
-            dag.update_status(task.task_id, TaskStatus.PENDING)
+            self._set_status(dag, task.task_id, TaskStatus.PENDING)
             logger.info('任务 %s 重试 %d/%d', task.task_id, task.retry_count, task.max_retries)
         else:
             # TODO(W5): 重规划 + 把下游任务的 depends_on 改接到新子任务
-            dag.update_status(task.task_id, TaskStatus.FAILED)
+            self._set_status(dag, task.task_id, TaskStatus.FAILED)
             logger.warning('任务 %s 重试耗尽', task.task_id)
         return None
 
@@ -230,33 +304,38 @@ class Orchestrator:
         '''
         if award.reason is NoBidReason.ALL_BUSY:
             now = time.monotonic()
-            first = self._busy_since.setdefault(task.task_id, now)
-            waited = now - first
-            dag.update_status(task.task_id, TaskStatus.PENDING)
+            with self._lock:
+                first = self._busy_since.setdefault(task.task_id, now)
+                waited = now - first
+            self._set_status(dag, task.task_id, TaskStatus.PENDING)
             if waited >= MAX_BUSY_WAIT_SECONDS:
                 logger.error(
                     '任务 %s 已等空闲 %.1fs 仍无人可接：调度层可能卡住，检查 is_busy 是否有人释放',
                     task.task_id, waited,
                 )
-                self._stalled = True
+                with self._lock:
+                    self._stalled = True
             else:
                 logger.warning(
                     '任务 %s 无人应标：能接的都忙着（已等 %.1fs），等下一轮', task.task_id, waited
                 )
             return
 
-        self._busy_since.pop(task.task_id, None)
+        with self._lock:
+            self._busy_since.pop(task.task_id, None)
+            already_relaxed = task.task_id in relaxed
         scale_hints = [h for h in award.relax_hints if h.action == 'scale']
         # drop 是降低能力门槛，需人工确认；只有全是 scale 建议时才自动放宽一次。
-        if scale_hints and len(scale_hints) == len(award.relax_hints) and task.task_id not in relaxed:
-            relaxed.add(task.task_id)
-            dag.update_status(task.task_id, TaskStatus.PENDING)
+        if scale_hints and len(scale_hints) == len(award.relax_hints) and not already_relaxed:
+            with self._lock:
+                relaxed.add(task.task_id)
+            self._set_status(dag, task.task_id, TaskStatus.PENDING)
             logger.warning(
                 '任务 %s 无人应标（%s），按建议 %s 放宽后重发',
                 task.task_id, award.reason, [h.field for h in scale_hints],
             )
             return
-        dag.update_status(task.task_id, TaskStatus.IMPOSSIBLE)
+        self._set_status(dag, task.task_id, TaskStatus.IMPOSSIBLE)
         logger.warning(
             '任务 %s 判定 impossible，原因=%s，缺口=%s',
             task.task_id, award.reason,
