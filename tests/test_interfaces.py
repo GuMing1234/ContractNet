@@ -236,15 +236,15 @@ def test_wildcard_agent_does_not_win_on_tie():
         assert res.winner.agent_id == 'agent_coder', f'列表顺序 {ids} 下派错人'
 
 
-def test_orchestrator_cancel_and_status_raise():
+def test_orchestrator_status_raises():
+    '''`cancel()` 已在 W4 实现（只置取消事件，不抛异常）；`status()` 仍是 W7。'''
     from contractnet.core.auctioneer import Auctioneer
     from contractnet.core.orchestrator import Orchestrator
     from contractnet.core.planner import Planner
     from contractnet.core.quality_gate import QualityGate
 
     orch = Orchestrator(planner=Planner(), auctioneer=Auctioneer(), quality_gate=QualityGate())
-    with pytest.raises(NotImplementedError):
-        orch.cancel()
+    orch.cancel()
     with pytest.raises(NotImplementedError):
         orch.status()
 

@@ -95,28 +95,33 @@ class _FlatPlanner:
 
 
 class _TrackingAgent:
-    '''记录同时在跑的数量；可用 Barrier 强制并发、用 sleep 拉长执行。'''
+    '''记录同时在跑的数量；可用 Barrier 强制并发、用 sleep 拉长执行、用 Event 卡住执行。'''
 
-    def __init__(self, barrier=None, sleep_seconds: float = 0.0) -> None:
+    def __init__(self, barrier=None, sleep_seconds: float = 0.0, hold=None) -> None:
         self.agent_id = 'agent_a'
         self.name = 'Tracking'
         self.task_types = ['code']
         self.is_busy = False
         self._barrier = barrier
         self._sleep = sleep_seconds
+        self._hold = hold
         self._lock = threading.Lock()
         self.calls = 0
         self.current = 0
         self.peak = 0
+        self.entered = threading.Event()
 
     def execute(self, contract):  # noqa: ANN001 - 测试替身
         with self._lock:
             self.calls += 1
             self.current += 1
             self.peak = max(self.peak, self.current)
+        self.entered.set()
         try:
             if self._barrier is not None:
                 self._barrier.wait(timeout=5)
+            if self._hold is not None:
+                self._hold.wait(timeout=5)
             if self._sleep:
                 time.sleep(self._sleep)
         finally:
@@ -159,3 +164,41 @@ def test_max_concurrent_caps_parallel_workers():
     assert len(result.artifacts) == 4
     assert agent.peak <= 2, f'并发上限应为 2，实际峰值 {agent.peak}'
     assert agent.peak == 2, '应当真的并发过，而不是退化成串行'
+
+
+# ──────────────────────────────────────────────
+# W4：超时与 cancel
+# ──────────────────────────────────────────────
+def test_task_timeout_marks_failed_and_ignores_late_writes():
+    '''超时只标记、不终止线程：任务被置 FAILED，线程后续写状态不再生效。'''
+    agent = _TrackingAgent(sleep_seconds=1.0)
+    orch = _make_pool_orchestrator(1, agent)
+    orch._task_timeout = 0.2
+
+    result = orch.run('g')
+
+    assert result.success is False
+    assert result.metrics['failed'] == 1
+    assert result.artifacts == [], '超时任务的成果物不应被回收'
+
+
+def test_cancel_stops_tasks_that_have_not_started():
+    '''cancel() 后：已在跑的任务跑完，未开始的任务不再进入 execute。'''
+    hold = threading.Event()
+    agent = _TrackingAgent(hold=hold)
+    orch = _make_pool_orchestrator(3, agent, max_concurrent=1)
+
+    box: dict[str, object] = {}
+
+    def _run() -> None:
+        box['result'] = orch.run('g')
+
+    runner = threading.Thread(target=_run)
+    runner.start()
+    assert agent.entered.wait(timeout=5), '第一个任务应已进入 execute'
+    orch.cancel()
+    hold.set()
+    runner.join(timeout=10)
+
+    assert not runner.is_alive(), 'run() 应在 cancel() 后退出'
+    assert agent.calls == 1, f'cancel 后未开始的任务不应执行，实际执行 {agent.calls} 次'

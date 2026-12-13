@@ -66,16 +66,20 @@ class Orchestrator:
         # 锁只包状态读写，不包 auction / execute / review，否则并发会退化成串行。
         self._lock = threading.Lock()
         self._inflight: set[str] = set()  # 已 submit 未回收的 task_id，防止同一任务被重复派发
+        self._timed_out: set[str] = set() # 已判定超时的 task_id，其后续状态写入一律忽略
+        self._task_timeout = DEFAULT_TASK_TIMEOUT_SECONDS
+        self._cancel_event = threading.Event()
 
     def register(self, agent) -> None:
         self._agents.append(agent)
 
     def cancel(self) -> None:
-        '''请求中止本次执行，向所有在跑任务发取消信号。
+        '''请求中止本次执行。
 
-        TODO(W4): 并发落地时实现，需配合主循环出口与线程池 shutdown。
+        语义：还没开始的任务不再开始（worker 入口检查 + 线程池 cancel_futures），
+        已经在跑的任务跑完当前步骤后退出，主循环在下一轮开头退出。
         '''
-        raise NotImplementedError('W4 实现')
+        self._cancel_event.set()
 
     def status(self) -> SystemStatus:
         '''当前系统快照（各状态任务计数、在跑任务、已用预算）。
@@ -101,11 +105,18 @@ class Orchestrator:
             self._dispatched = False
             self._busy_since.clear()
             self._inflight.clear()
+            self._timed_out.clear()
+        self._cancel_event.clear()
 
         pool = ThreadPoolExecutor(max_workers=self.max_concurrent)
         pending: dict[Future, Task] = {}
+        submitted_at: dict[Future, float] = {}
         try:
             while not self._all_terminal(dag):
+                if self._cancel_event.is_set():
+                    logger.warning('收到 cancel()，主循环退出')
+                    break
+
                 with self._lock:
                     self._dispatched = False
                     ready = [t for t in dag.ready_tasks() if t.task_id not in self._inflight]
@@ -117,13 +128,15 @@ class Orchestrator:
                 for task in ready:
                     future = pool.submit(self._run_one, task, dag, relaxed)
                     pending[future] = task
+                    submitted_at[future] = time.monotonic()
                     with self._lock:
                         self._inflight.add(task.task_id)
 
                 if pending:
-                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    done, _ = wait(pending, timeout=self._task_timeout, return_when=FIRST_COMPLETED)
                     for future in done:
                         task = pending.pop(future)
+                        submitted_at.pop(future, None)
                         with self._lock:
                             self._inflight.discard(task.task_id)
                         try:
@@ -136,6 +149,7 @@ class Orchestrator:
                             continue
                         if artifact is not None:
                             produced.append(artifact)
+                    self._sweep_timeouts(dag, pending, submitted_at)
 
                 with self._lock:
                     stalled = self._stalled
@@ -156,11 +170,18 @@ class Orchestrator:
             # 主循环靠 all_terminal 判断退出，不收就会把已经完成的成果物丢掉。
             for future in list(pending):
                 task = pending.pop(future)
+                submitted_at.pop(future, None)
                 with self._lock:
                     self._inflight.discard(task.task_id)
                 try:
-                    artifact = future.result()
+                    artifact = future.result(timeout=self._task_timeout)
                 except CancelledError:
+                    continue
+                except TimeoutError:
+                    logger.error('任务 %s 退出前仍未完成，置 FAILED', task.task_id)
+                    self._fail_quietly(dag, task.task_id)
+                    with self._lock:
+                        self._timed_out.add(task.task_id)
                     continue
                 except Exception:              # noqa: BLE001 - 单任务异常不得拖垮整轮
                     logger.exception('任务 %s 的线程异常退出', task.task_id)
@@ -191,8 +212,13 @@ class Orchestrator:
             return dag.all_terminal()
 
     def _set_status(self, dag: TaskDAG, task_id: str, status: TaskStatus) -> None:
-        '''状态转移统一走锁：并发后多个线程会同时改同一张图。'''
+        '''状态转移统一走锁：并发后多个线程会同时改同一张图。
+
+        已判定超时的任务直接忽略写入 —— 它的线程还在跑，不能再把 FAILED 覆盖回 DONE。
+        '''
         with self._lock:
+            if task_id in self._timed_out:
+                return
             dag.update_status(task_id, status)
 
     def _fail_quietly(self, dag: TaskDAG, task_id: str) -> None:
@@ -204,6 +230,28 @@ class Orchestrator:
             self._set_status(dag, task_id, TaskStatus.FAILED)
         except (KeyError, ValueError):
             logger.error('任务 %s 当前状态不允许置 FAILED，保持原状', task_id)
+
+    def _sweep_timeouts(
+        self,
+        dag: TaskDAG,
+        pending: dict[Future, Task],
+        submitted_at: dict[Future, float],
+    ) -> None:
+        '''超时只标记、不终止线程：worker 仍在跑，后续写状态会被 `_set_status` 忽略。'''
+        now = time.monotonic()
+        overdue = [f for f in pending if now - submitted_at[f] > self._task_timeout]
+        for future in overdue:
+            task = pending.pop(future)
+            submitted_at.pop(future, None)
+            with self._lock:
+                self._inflight.discard(task.task_id)
+            logger.error(
+                '任务 %s 超过 %.0fs 未完成，置 FAILED（线程仍在跑，后续写入会被忽略）',
+                task.task_id, self._task_timeout,
+            )
+            self._fail_quietly(dag, task.task_id)
+            with self._lock:
+                self._timed_out.add(task.task_id)
 
     # ──────────────────────────────────────────
     def _run_one(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
@@ -217,6 +265,9 @@ class Orchestrator:
 
     def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
         '''跑一个任务：造契约 → 竞标 → 执行 → 门控 → 归档/重试。'''
+        if self._cancel_event.is_set():
+            return None
+
         with self._lock:
             relax = task.task_id in relaxed
         contract = self._make_contract(task, relax=relax)
