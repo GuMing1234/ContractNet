@@ -437,6 +437,29 @@ class OutputSpec(BaseModel):
 > ⚠️ **设计陷阱 D-04**：如果只实现 `json.loads` 分支，
 > 代码/文档产物的 L1 会全部走"跳过"或"异常"，等于**门控第一层形同虚设**。
 
+### `artifact_type` 与 `kind` 的关系（落盘用，W5）
+
+两者**含义不同，不要互相推导**：
+
+| 字段                     | 含义             | 取值                                   |
+| ------------------------ | ---------------- | -------------------------------------- |
+| `Artifact.artifact_type` | 内容的**形态**   | `text` / `code` / `data` / `report`    |
+| `OutputSpec.kind`        | L1 的**校验方式** | `json` / `python` / `text` / `binary`  |
+
+落盘扩展名按 `artifact_type` 映射（5.2）：
+
+| `artifact_type` | 扩展名 |
+| --------------- | ------ |
+| `code`          | `.py`  |
+| `data`          | `.json` |
+| `report`        | `.md`  |
+| `text`          | `.txt` |
+| 其他 / 未知     | `.txt` |
+
+> ⚠️ 扩展名**不看 `artifact.file_path` 的后缀**：该字段目前恒为 `None`，且属于模型可写字段，不能用来拼文件名。
+> ⚠️ `manifest.json` 记**真实的 `artifact_type`**，读者以 manifest 为准，不要用扩展名反推内容形态。
+> ⚠️ `agent.py` 目前把 `artifact_type` 硬写为 `'text'`，所以 5.6 落地前落盘全是 `.txt`。
+
 ## 3.7 Bid
 
 | 字段               | 类型      | 说明                                                   |
