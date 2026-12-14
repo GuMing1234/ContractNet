@@ -101,21 +101,58 @@
 > - 工具链放 **W5**（`04-design.md` §6.2 的 Agent 行原写「W6 接入」，由 5.5 一并改掉）
 > - QG 的 `max_tokens` 被当成字符上限的 bug（W3 发现）也放 **W5**
 > - `main` 的 ruleset 保持现状不动（与 `dev` 的差异记录在 `docs/weekly/W4.md`）
+> - 5.1 / 5.2 的接口已定稿（见本节「接口定稿」）；`code_run` 按 task 隔离目录与 5.6（`artifact_type` 按内容给）一并排入 W5
 >
 > **负责人按模块归属预填，需本人在群里确认认领后再改状态。**
 
 | #   | 任务                                                      | 负责人               | 状态 | 验收标准                                                     |
 | --- | --------------------------------------------------------- | -------------------- | ---- | ------------------------------------------------------------ |
-| 5.1 | Agent 工具链：`chat(tools=...)` + 真调 sandbox            | 夏传祥 R4 + 张哲闻 R5 | 待领 | 真跑一次工具调用并贴日志；权限矩阵在 `execute()` 前生效      |
-| 5.2 | 成果物落盘：StateStore 注入 + `--out`                     | 宋旭涛 R1 + 贺持 R7   | 待领 | `run --out <dir>` 跑完能看到产物文件；`store` 真的被写入     |
+| 5.1 | Agent 工具链：`chat(tools=...)` + 真调 sandbox            | 夏传祥 R4 + 张哲闻 R5 | 待领 | 真跑一次工具调用并贴日志；权限矩阵在 `execute()` 前生效；`code_run` 按 `<workspace>/<task_id>/` 隔离（见接口定稿）；`set(TOOL_SCHEMAS) == set(ToolSandbox()._handlers())` 测试通过 |
+| 5.2 | 成果物落盘：StateStore 注入 + `--out`                     | 宋旭涛 R1 + 贺持 R7   | 待领 | `run --out <dir>` 跑完能看到产物文件；`store` 真的被写入；每次 run 一个 `<out>/<trace_id>/` 子目录，文件名只用 `task_id`，扩展名按 `artifact_type` 映射、以 `manifest.json` 为准 |
 | 5.3 | QG bug：`max_tokens`（5000 token）被当成字符上限          | 贺之瀚 R6            | 待领 | 长产出不再被误判失败；补一条回归测试                         |
 | 5.4 | 对照检查启动（我们 vs 参考实现）                          | 全员，R1 汇总        | 待领 | 差异清单初稿进 `docs/`，每人至少一条；**不得复制参考实现代码** |
-| 5.5 | 文档口径修正：§6.2 三行 + 工具链 W5/W6 口径              | 宋旭涛 R1            | 待领 | §6.2 与代码一致（Orchestrator / StateStore / Agent 三行）     |
+| 5.5 | 文档口径修正：§6.2 三行 + 工具链 W5/W6 口径              | 宋旭涛 R1            | 待领 | §6.2 与代码一致（Orchestrator / StateStore / Agent 三行）；`artifact_type` 与 QG `kind` 的映射表落在 §3.6 旁 |
+| 5.6 | `Artifact.artifact_type` 按产出内容给（现在恒为 `text`）   | 夏传祥 R4            | 待领 | 产出代码时 `artifact_type='code'`，落盘出现 `.py`；补一条测试 |
 
-**开工前要先定的两个接口（24 小时通知）**：
+### 接口定稿（2026-12-13 通知，24 小时异议期）
 
-- **工具 schema**：谁产出（`tools/builtins.py` 还是新文件）、形状、权限过滤放在 Agent 还是 Sandbox
-- **落盘**：`--out` 的语义（目录 / 单文件、覆盖 / 追加）、`Artifact` 落盘格式、store 落盘方法的签名
+**① 工具 schema**
+
+- `tools/schema.py`（R5 新增）：`TOOL_SCHEMAS` + `tool_schemas(names)`，未知名字抛 `ValueError`
+- 参数只留 sandbox 真正会读的：`file_read(path)` / `file_write(path, content)` / `list_dir(path)` /
+  `code_run(code, language)` / `test_run(target)`
+- 六个资源上限**全部不进 schema**：`cwd`、`timeout`、`max_output_chars`、`max_bytes`、`max_depth`、
+  `max_file_write_bytes` —— 统一由 `SandboxLimits` 控制，模型不可覆盖
+- 权限过滤放 Agent（R4）：传 `tools` 前按 `self.tools` − `forbidden_tools` 过滤；
+  收到 `tool_call` 再校验一次，不在权限内就回填 `Error`（现在没有这道）
+- `names` 校验放 `BaseAgent.__init__`，不要等第一次 `chat()` 才抛
+- `required_tools` 在竞标阶段**已经是硬门槛**（Auctioneer 阶段 1），执行侧不做强制校验；
+  `forbidden_tools` 目前无人使用，本次由 Agent 侧过滤
+- 必加测试：`set(TOOL_SCHEMAS) == set(ToolSandbox()._handlers())`
+
+**② `code_run` 的工作目录**（不修则集成真跑必踩）
+
+- 现状：`file_write` 落在 workspace 根，`code_run` 跑在临时子目录 →
+  模型「先写 `solution.py` 再 `import`」必然 `ModuleNotFoundError`；而 `test_run` 的 cwd 是根，更迷惑
+- 定：每个 task 一个子目录 `<workspace>/<task_id>/`，`file_write` / `code_run` / `test_run` 都以它为根
+- `ToolSandbox.execute(tool_name, args)` 是**冻结签名**，不要改；
+  改为派发时给 agent 换一个 workspace 指向该子目录的 sandbox 实例
+
+**③ 落盘**
+
+- `--out` 是目录，每次 run 一个子目录 `<out>/<trace_id>/`（不再「不清空 + 覆盖」）
+- 文件名只用 `task_id`（**不要用 `artifact.file_path`**）；内容文件 + `manifest.json`
+- 扩展名按 `artifact_type` 映射（`code→.py` / `data→.json` / `report→.md` / `text→.txt`），未知 → `.txt`；
+  不看 `file_path` 后缀；`manifest` 记真实 `artifact_type`，读者以 `manifest` 为准
+- 落盘放 CLI（R1），数据只从 `RunResult.artifacts` 取，**不要再从 store 读一遍**
+- store 保持内存；R7 确认 `save_artifact` 的返回与重复保存行为
+- `artifact_type`（内容形态）与 QG 的 `kind`（校验方式）含义不同，映射表放 `04-design.md` §3.6 旁
+
+**④ 成本提醒**
+
+接上工具后单任务循环上限是 `contract.deadline_steps = 15`（不是 `constraints.max_steps`），
+5 个任务最坏 75 次付费调用。周四集成真跑按这个算预算；
+prompt 里加「工具调用不超过 3 次」软约束（R4）。
 
 **W5 不做**（顺延）：重规划、冲突检测 / 解决、死锁防护、门控 L3（W6）；Tracer 真打点、Dashboard、评估 / 基线（W7）。
 
