@@ -150,6 +150,7 @@ class Orchestrator:
                             self._fail_quietly(dag, task.task_id)
                             continue
                         if artifact is not None:
+                            self._archive(artifact)
                             produced.append(artifact)
                     self._sweep_timeouts(dag, pending, submitted_at)
 
@@ -190,6 +191,7 @@ class Orchestrator:
                     self._fail_quietly(dag, task.task_id)
                     continue
                 if artifact is not None:
+                    self._archive(artifact)
                     produced.append(artifact)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -207,6 +209,18 @@ class Orchestrator:
                 'stalled': self._stalled,
             },
         )
+
+    def _archive(self, artifact: Artifact) -> None:
+        '''把成果物写入 StateStore（W5 §5.2）。
+
+           只在主循环的收集点调用，不要放进 `_run_one_body`：
+           超时任务的线程可能在本轮 run 结束之后才返回，
+           那时再写 store 会出现「store 里有、RunResult 里没有」的成果物。
+        '''
+        if self.store is None:
+            return
+        artifact_id = self.store.save_artifact(artifact)
+        logger.debug('成果物 %s 已写入 store', artifact_id)
 
     # ──────────────────────────────────────────
     def _all_terminal(self, dag: TaskDAG) -> bool:

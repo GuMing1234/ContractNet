@@ -143,3 +143,20 @@ def test_event_payload_and_task_id_roundtrip():
     assert len(got) == 1
     assert got[0].task_id is None
     assert got[0].payload == {'conflict_type': 'file_write', 'paths': ['a.py']}
+
+# ──────────────────────────────────────────────
+# W5 5.2：Orchestrator 注入 StateStore 后，成果物必须真的写入
+# ──────────────────────────────────────────────
+def test_orchestrator_writes_artifacts_into_store():
+    from contractnet.cli import build_orchestrator
+
+    orch = build_orchestrator()          # 离线假实现，不调模型、零成本
+    assert orch.store is not None, 'build_orchestrator 必须注入 StateStore'
+
+    result = orch.run('写一个 hello world')
+
+    stored = orch.store.all_artifacts()
+    assert len(stored) == len(result.artifacts)
+    assert {a.artifact_id for a in stored} == {
+        a.artifact_id for a in result.artifacts
+    }

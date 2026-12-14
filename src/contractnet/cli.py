@@ -22,6 +22,7 @@ from contractnet.core.planner import Planner
 from contractnet.core.quality_gate import QualityGate
 from contractnet.llm.gateway import LLMGateway
 from contractnet.memory.agent_memory import AgentMemory
+from contractnet.memory.store import StateStore
 from contractnet.tools.sandbox import ToolSandbox
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
         planner=Planner(llm=planner_llm),
         auctioneer=_build_auctioneer(use_llm),
         quality_gate=QualityGate(judge=judge_llm),
+        store=StateStore(),
     )
     for agent_id, name, task_types, tools in _AGENT_SPECS:
         orch.register(
