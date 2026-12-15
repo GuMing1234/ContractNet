@@ -3,13 +3,18 @@
 用法：
     python -m contractnet.cli run "实现一个带 JWT 认证的 Todo API"
     python -m contractnet.cli run --offline "实现一个带 JWT 认证的 Todo API"
+    python -m contractnet.cli run --offline --out workspace/out "写一个 hello world"
     python -m contractnet.cli info
 '''
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import click
 from pydantic import ValidationError
@@ -20,12 +25,16 @@ from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.planner import Planner
 from contractnet.core.quality_gate import QualityGate
+from contractnet.core.types import RunResult
 from contractnet.llm.gateway import LLMGateway
 from contractnet.memory.agent_memory import AgentMemory
 from contractnet.memory.store import StateStore
+from contractnet.observability import get_tracer, reset_tracer
 from contractnet.tools.sandbox import ToolSandbox
 
 logger = logging.getLogger(__name__)
+
+_ARTIFACT_EXTENSIONS = {'code': '.py', 'data': '.json', 'report': '.md', 'text': '.txt'}
 
 _AGENT_SPECS = [
     (
@@ -111,6 +120,43 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
     return orch
 
 
+def _export_artifacts(out: Path, trace_id: str, result: RunResult) -> Path:
+    '''先在同一文件系统写齐内容和清单，再一次性发布本次运行目录。'''
+    target = out / trace_id
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            raise click.ClickException(f'运行目录已存在，拒绝覆盖：{target}')
+        # Windows 可能把临时目录重定向到另一卷，重命名两端都使用同一实际目录。
+        root = out.resolve()
+        with TemporaryDirectory(dir=root) as tmp:
+            stage = Path(tmp) / trace_id
+            stage.mkdir()
+            entries = []
+            for art in result.artifacts:
+                # task_id 只能是文件名的一部分，绝不按模型返回的 file_path 写入。
+                if not re.fullmatch(r'[\w-]+', art.task_id):
+                    raise click.ClickException(f'无法用该 task_id 命名文件：{art.task_id!r}')
+                filename = art.task_id + _ARTIFACT_EXTENSIONS.get(art.artifact_type, '.txt')
+                with (stage / filename).open('x', encoding='utf-8', newline='') as stream:
+                    stream.write(art.content)
+                entries.append({
+                    'task_id': art.task_id,
+                    'artifact_id': art.artifact_id,
+                    'artifact_type': art.artifact_type,
+                    'filename': filename,
+                    'quality': art.quality,
+                })
+            manifest = {'trace_id': trace_id, 'success': result.success, 'artifacts': entries}
+            with (stage / 'manifest.json').open('x', encoding='utf-8') as stream:
+                json.dump(manifest, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write('\n')
+            stage.rename(root / trace_id)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f'无法导出成果物到 {target}：{exc}') from exc
+    return target
+
+
 @click.group()
 def main() -> None:
     '''ContractNet —— 契约驱动的多 Agent 协作调度框架。'''
@@ -120,8 +166,15 @@ def main() -> None:
 @main.command()
 @click.argument('goal')
 @click.option('--offline', is_flag=True, help='使用假实现，不调用 LLM')
-def run(goal: str, offline: bool) -> None:
+@click.option(
+    '--out', type=click.Path(file_okay=False, writable=True, path_type=Path),
+    help='将成果物和 manifest.json 保存到指定目录的 <trace_id> 子目录',
+)
+def run(goal: str, offline: bool, out: Path | None) -> None:
     '''跑一个目标。'''
+    # 同一进程可多次调用 CLI，每次都从新 trace 开始，目录名与 worker 日志一致。
+    reset_tracer()
+    trace_id = get_tracer().trace_id
     orch = build_orchestrator(use_llm=not offline)
     if offline:
         mode = '离线假实现（--offline）'
@@ -140,6 +193,9 @@ def run(goal: str, offline: bool) -> None:
     click.echo('=' * 50)
     for art in result.artifacts:
         click.echo(f'  quality={art.quality}  {art.content[:60]}')
+    if out is not None:
+        directory = _export_artifacts(out, trace_id, result)
+        click.echo(f'成果物目录：{directory}')
 
 
 @main.command()
