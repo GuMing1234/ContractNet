@@ -1,3 +1,14 @@
+"""QualityGate 的输出 token 预算只针对 Artifact.content。
+
+需要强制执行 max_tokens 时，在运行环境安装可选依赖并配置执行模型的本地词表。
+
+    python -m pip install tokenizers
+    export CONTRACTNET_TOKENIZER_PATH=/path/to/tokenizer.json
+
+此模式不联网，不计提示词和额外特殊标记。指定了词表但加载或编码失败时，L1 报错。
+未配置词表时，正则估算仅供观察，L1 通过不代表已核验 token 预算。
+"""
+
 from __future__ import annotations
 
 import ast
@@ -29,7 +40,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Artifact 不携带模型用量。没有本地词表时按常见子词形态估算，避免把长串算作一个词。
+# Artifact 不携带模型用量。正则无法还原模型的子词合并规则，估算值只用于提示。
 _ESTIMATED_TOKEN = re.compile(
     r' ?[A-Za-z]{1,5}|[0-9]{1,3}'               # 英文单词片段、数字组
     r'|([\u3400-\u9fff])(?!\1)[\u3400-\u9fff]'  # 相邻不同汉字按双字词估算
@@ -106,42 +117,62 @@ class QualityGate:
 
         content = artifact.content
         if artifact.task_id != contract.task_id:
-            error = '成果物 task_id 与契约不一致。'
-        elif not content.strip():
-            error = '成果物 content 为空，请提交非空内容。'
-        else:
-            error = self._check_token_budget(content, contract.constraints.max_tokens)
-            if error is None:
-                error = self._check_payload(content, contract.output_spec)
+            return LayerResult(
+                layer='schema', passed=False, message='成果物 task_id 与契约不一致。'
+            )
+        if not content.strip():
+            return LayerResult(
+                layer='schema', passed=False, message='成果物 content 为空，请提交非空内容。'
+            )
 
+        budget = self._check_token_budget(content, contract.constraints.max_tokens)
+        if not budget.passed:
+            return budget
+
+        error = self._check_payload(content, contract.output_spec)
         return LayerResult(
-            layer = 'schema',
-            passed = error is None,
-            message = error or '格式校验通过。'
+            layer='schema',
+            passed=error is None,
+            message=error or f'格式校验通过。{budget.message}',
         )
 
     @staticmethod
-    def _check_token_budget(content: str, max_tokens: int) -> str | None:
+    def _check_token_budget(content: str, max_tokens: int) -> LayerResult:
+        """仅分词器计数可判定超限，估算模式允许继续执行格式和语义校验。"""
         path = os.getenv('CONTRACTNET_TOKENIZER_PATH')
-        if path:
-            try:
-                tokenizer = _load_tokenizer(path)
-                count = len(tokenizer.encode(content, add_special_tokens=False).ids)
-            except Exception as exc:
-                # 显式选择了模型分词器时，不能在配置错误后悄悄切换计量方式。
-                return (
-                    f'输出 token 计数失败（{type(exc).__name__}），'
-                    '请检查 tokenizers 和 CONTRACTNET_TOKENIZER_PATH。'
-                )
-        else:
-            count = sum(
+        if not path:
+            estimate = sum(
                 2 if part.lastgroup == 'emoji' else 1
                 for part in _ESTIMATED_TOKEN.finditer(content)
             )
-        if count > max_tokens:
-            source = '分词器计数' if path else '本地估算'
-            return f'输出 token 数为 {count}（{source}），超过契约限制 max_tokens={max_tokens}。'
-        return None
+            return LayerResult(
+                layer='schema',
+                passed=True,
+                message=f'输出 token 估算为 {estimate}，仅供参考，未校验 max_tokens={max_tokens}。',
+            )
+
+        try:
+            tokenizer = _load_tokenizer(path)
+            count = len(tokenizer.encode(content, add_special_tokens=False).ids)
+        except Exception as exc:
+            return LayerResult(
+                layer='schema',
+                passed=False,
+                message=(
+                    f'输出 token 计数失败（{type(exc).__name__}），'
+                    '请检查 tokenizers 和 CONTRACTNET_TOKENIZER_PATH。'
+                ),
+            )
+
+        within_budget = count <= max_tokens
+        status = '符合' if within_budget else '超过'
+        return LayerResult(
+            layer='schema',
+            passed=within_budget,
+            message=(
+                f'输出 token 数为 {count}（分词器计数），{status}契约限制 max_tokens={max_tokens}。'
+            ),
+        )
 
     # L1格式校验：本地outputspec校验
     def _check_payload(self, content: str, spec: OutputSpec) -> str | None:
