@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -32,6 +31,20 @@ class ToolSandbox:
         self.limits = limits or SandboxLimits()
         self._root = Path(workspace).expanduser().resolve()
         self._root.mkdir(parents=True, exist_ok=True)
+
+    def for_task(self, task_id: str) -> ToolSandbox:
+        """返回 workspace 指向 <workspace>/<task_id>/ 的任务级沙箱。"""
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("task_id 必须是非空字符串")
+        if "/" in task_id or "\\" in task_id:
+            raise ValueError("task_id 不能包含路径分隔符")
+        candidate = Path(task_id)
+        if candidate.is_absolute() or candidate.parts != (task_id,) or task_id in (".", ".."):
+            raise ValueError("task_id 必须是单级目录名")
+        task_root = self._root / task_id
+        if task_root.is_symlink():
+            raise ValueError("task_id 不能指向符号链接")
+        return ToolSandbox(workspace=str(task_root), limits=self.limits)
 
     def execute(self, tool_name: str, args: dict) -> ToolResult:
         """执行一个工具调用，返回 ToolResult。
@@ -116,14 +129,13 @@ class ToolSandbox:
         language = args.get("language", "python")
         if not isinstance(language, str):
             raise TypeError("language 必须是字符串")
-        with tempfile.TemporaryDirectory(dir=self._root) as tmp:
-            result = builtin_tools.code_run(
-                code,
-                language=language,
-                timeout=self.limits.code_run_timeout_s,
-                cwd=tmp,
-                max_output_chars=self.limits.max_output_chars,
-            )
+        result = builtin_tools.code_run(
+            code,
+            language=language,
+            timeout=self.limits.code_run_timeout_s,
+            cwd=str(self._root),
+            max_output_chars=self.limits.max_output_chars,
+        )
         return self._from_builtin("code_run", result)
 
     def _test_run(self, args: dict) -> ToolResult:
