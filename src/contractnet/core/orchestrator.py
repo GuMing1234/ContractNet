@@ -296,7 +296,7 @@ class Orchestrator:
             agent = None
             if award.winner is not None:
                 agent = next(a for a in self._agents if a.agent_id == award.winner.agent_id)
-                agent.set_busy(True)       # submit 之前置 busy；唯一写方是 Orchestrator
+                agent.set_busy(True)       # 在释放授标锁前独占中标 Agent
         if agent is None:
             self._handle_no_bid(task, dag, award, relaxed)
             return None
@@ -307,15 +307,21 @@ class Orchestrator:
         self._set_status(dag, task.task_id, TaskStatus.RUNNING)
         with self._lock:
             self._dispatched = True
+        # CLI 注入的根沙箱由多个 Agent 共享。只替换本次中标者的引用。
+        root_sandbox = getattr(agent, 'sandbox', None)
         try:
+            if root_sandbox is not None:
+                agent.sandbox = root_sandbox.for_task(contract.task_id)
             artifact = agent.execute(contract)
         except Exception:                  # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
             logger.exception('任务 %s 执行异常，置 FAILED', task.task_id)
             self._set_status(dag, task.task_id, TaskStatus.FAILED)
             return None
         finally:
-            # execute 返回即释放（§5.12 busy_agent_ids 口径）。
-            # 超时任务不会走到这里 —— 线程还在跑，busy 必须等它真的返回才释放。
+            # 先恢复再释放，防止下次授标从上一次的任务目录继续派生。
+            # 主循环标记超时时，仍由实际执行的线程负责清理。
+            if root_sandbox is not None:
+                agent.sandbox = root_sandbox
             agent.set_busy(False)
 
         self._set_status(dag, task.task_id, TaskStatus.REVIEWING)
