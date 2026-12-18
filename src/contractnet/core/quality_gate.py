@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from jsonschema import ValidationError, validate
@@ -27,6 +28,28 @@ if TYPE_CHECKING:
     from contractnet.memory.store import StateStore
 
 logger = logging.getLogger(__name__)
+
+# Artifact 不携带模型用量。没有本地词表时按常见子词形态估算，避免把长串算作一个词。
+_ESTIMATED_TOKEN = re.compile(
+    r' ?[A-Za-z]{1,5}|[0-9]{1,3}'               # 英文单词片段、数字组
+    r'|([\u3400-\u9fff])(?!\1)[\u3400-\u9fff]'  # 相邻不同汉字按双字词估算
+    r'|(?P<emoji>[\U0001f300-\U0001faff])'       # 常见表情按两个 token 估算
+    r'| {1,128}|\t{1,8}|[\r\n]{1,16}|.'         # 空白段、其他单个字符
+)
+
+
+@lru_cache(maxsize=1)
+def _load_tokenizer(path: str):
+    """只加载本地 tokenizer.json，禁用会改变正文计数的截断和补齐。"""
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(path)
+    if hasattr(tokenizer, 'compile'):  # tokenizers 1.x
+        tokenizer.truncation = tokenizer.padding = None
+        return tokenizer.compile()
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    return tokenizer
 
 
 class QualityGate:
@@ -82,22 +105,43 @@ class QualityGate:
         '''L1 格式校验：先验通用约束，再按 OutputSpec.kind 进行本地校验。'''
 
         content = artifact.content
-        # 冻结模型没有字符上限或 tokenizer。W3 用 max_tokens 作为字符数上限。
-        size_limit = contract.constraints.max_tokens
         if artifact.task_id != contract.task_id:
             error = '成果物 task_id 与契约不一致。'
         elif not content.strip():
             error = '成果物 content 为空，请提交非空内容。'
-        elif len(content) > size_limit:
-            error = f'成果物长度为 {len(content)} 字符，超过契约上限 {size_limit}。'
         else:
-            error = self._check_payload(content, contract.output_spec)
-        
+            error = self._check_token_budget(content, contract.constraints.max_tokens)
+            if error is None:
+                error = self._check_payload(content, contract.output_spec)
+
         return LayerResult(
             layer = 'schema',
             passed = error is None,
             message = error or '格式校验通过。'
         )
+
+    @staticmethod
+    def _check_token_budget(content: str, max_tokens: int) -> str | None:
+        path = os.getenv('CONTRACTNET_TOKENIZER_PATH')
+        if path:
+            try:
+                tokenizer = _load_tokenizer(path)
+                count = len(tokenizer.encode(content, add_special_tokens=False).ids)
+            except Exception as exc:
+                # 显式选择了模型分词器时，不能在配置错误后悄悄切换计量方式。
+                return (
+                    f'输出 token 计数失败（{type(exc).__name__}），'
+                    '请检查 tokenizers 和 CONTRACTNET_TOKENIZER_PATH。'
+                )
+        else:
+            count = sum(
+                2 if part.lastgroup == 'emoji' else 1
+                for part in _ESTIMATED_TOKEN.finditer(content)
+            )
+        if count > max_tokens:
+            source = '分词器计数' if path else '本地估算'
+            return f'输出 token 数为 {count}（{source}），超过契约限制 max_tokens={max_tokens}。'
+        return None
 
     # L1格式校验：本地outputspec校验
     def _check_payload(self, content: str, spec: OutputSpec) -> str | None:
@@ -168,7 +212,7 @@ class QualityGate:
     # L1:文本格式校验
     @staticmethod
     def _check_text(content: str, spec: OutputSpec) -> str | None:
-        '''文本格式检查:非空、文本长度上限、字符集编码'''
+        '''校验 UTF-8 编码、最少字符数和必含片段。'''
 
         try:
             content.encode('utf-8', errors='strict')

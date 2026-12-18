@@ -1,6 +1,8 @@
-'''W3 QualityGate 验收测试。'''
+'''QualityGate 验收测试。'''
 
 from unittest.mock import Mock
+
+import pytest
 
 from contractnet.core.quality_gate import QualityGate
 from contractnet.core.types import Artifact, Contract, LLMResponse, OutputSpec
@@ -61,3 +63,30 @@ def test_no_judge_skips_semantic_and_preserves_no_score():
     semantic, impact = result.details[1:]
     assert semantic.passed and semantic.score is None and semantic.message == '裁判未启用'
     assert impact.passed and impact.message == '占位，W6 实现'
+
+
+def test_long_output_at_max_tokens_passes():
+    # 用 DeepSeek-V3 词表核对过，10001 个字符恰好是 5000 个正文 token。
+    content = 'cat' + ' a' * 4999
+
+    result = _review(content)
+
+    assert result.passed
+    assert result.details[0].layer == 'schema' and result.details[0].passed
+
+
+@pytest.mark.parametrize(('content', 'tokens'), [
+    pytest.param('a b' + ' a' * 4999, 5001, id='same-length-one-token-over'),
+    pytest.param('😀' * 2501, 5002, id='fewer-characters-than-budget'),
+])
+def test_output_over_max_tokens_fails_schema_and_skips_judge(content, tokens):
+    judge = Mock(spec=['chat'])
+
+    result = _review(content, judge)
+
+    assert (result.passed, result.layer, result.score) == (False, 'schema', None)
+    assert [detail.layer for detail in result.details] == ['schema']
+    assert result.feedback == result.details[0].message
+    assert '输出 token' in result.feedback and str(tokens) in result.feedback
+    assert '超过' in result.feedback and 'max_tokens=5000' in result.feedback
+    judge.chat.assert_not_called()
