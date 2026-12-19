@@ -20,8 +20,9 @@ class FakeGateway:
     instances: list['FakeGateway'] = []
 
     def __init__(self, **kwargs) -> None:
-        self.api_key = 'test-key'
-        self.base_url = 'https://opencode.ai/inference/go/openai/v1'
+        self.kwargs = kwargs
+        self.api_key = kwargs.get('api_key') or 'test-key'
+        self.base_url = kwargs.get('base_url') or 'https://opencode.ai/inference/go/openai/v1'
         self.model = kwargs.get('model') or 'fake-model'
         self.module = kwargs.get('module', 'default')
         self.session_id = 'fake-session'
@@ -34,6 +35,8 @@ def _clear_llm_env(monkeypatch) -> None:
         'CONTRACTNET_BASE_URL',
         'CONTRACTNET_MODEL',
         'CONTRACTNET_JUDGE_MODEL',
+        'CONTRACTNET_JUDGE_API_KEY',
+        'CONTRACTNET_JUDGE_BASE_URL',
         'CONTRACTNET_SESSION_ID',
     ):
         monkeypatch.delenv(key, raising=False)
@@ -91,6 +94,41 @@ def test_real_build_warns_missing_judge_and_logs_cost(tmp_path, monkeypatch, cap
 
     assert 'CONTRACTNET_JUDGE_MODEL' in caplog.text
     assert '本次将调用真实 LLM' in caplog.text
+
+
+def test_real_build_judge_can_use_its_own_key_and_endpoint(tmp_path, monkeypatch):
+    '''裁判可以连到与执行不同的服务商：CONTRACTNET_JUDGE_API_KEY / _BASE_URL 独立于执行侧。'''
+    monkeypatch.chdir(tmp_path)
+    _clear_llm_env(monkeypatch)
+    FakeGateway.instances.clear()
+    monkeypatch.setattr(cli, 'LLMGateway', FakeGateway)
+    monkeypatch.setenv('CONTRACTNET_JUDGE_MODEL', 'deepseek-chat')
+    monkeypatch.setenv('CONTRACTNET_JUDGE_API_KEY', 'judge-key-for-test')
+    monkeypatch.setenv('CONTRACTNET_JUDGE_BASE_URL', 'https://api.deepseek.com/v1')
+
+    cli.build_orchestrator(use_llm=True)
+
+    planner, agent, judge = FakeGateway.instances
+    assert judge.kwargs['model'] == 'deepseek-chat'
+    assert judge.kwargs['api_key'] == 'judge-key-for-test'
+    assert judge.kwargs['base_url'] == 'https://api.deepseek.com/v1'
+    assert planner.kwargs.get('api_key') is None, '执行侧不受裁判 key 影响'
+    assert agent.kwargs.get('base_url') is None, '执行侧不受裁判 base_url 影响'
+
+
+def test_real_build_judge_key_optional_falls_back_to_executor(tmp_path, monkeypatch):
+    '''只给了 CONTRACTNET_JUDGE_MODEL 时，api_key / base_url 传 None，由网关回落到执行侧。'''
+    monkeypatch.chdir(tmp_path)
+    _clear_llm_env(monkeypatch)
+    FakeGateway.instances.clear()
+    monkeypatch.setattr(cli, 'LLMGateway', FakeGateway)
+    monkeypatch.setenv('CONTRACTNET_JUDGE_MODEL', 'some-other-model')
+
+    cli.build_orchestrator(use_llm=True)
+
+    judge = FakeGateway.instances[2]
+    assert judge.kwargs.get('api_key') is None
+    assert judge.kwargs.get('base_url') is None
 
 
 def test_run_offline_prints_mode(tmp_path, monkeypatch):
