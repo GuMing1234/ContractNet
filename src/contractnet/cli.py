@@ -92,7 +92,12 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
             judge_model = os.environ.get('CONTRACTNET_JUDGE_MODEL') or ''
             if not judge_model:
                 logger.warning('未配置 CONTRACTNET_JUDGE_MODEL，裁判将与执行模型相同')
-            judge_llm = LLMGateway(module='judge', model=judge_model or None)
+            judge_llm = LLMGateway(
+                module='judge',
+                model=judge_model or None,
+                api_key=os.environ.get('CONTRACTNET_JUDGE_API_KEY') or None,
+                base_url=os.environ.get('CONTRACTNET_JUDGE_BASE_URL') or None,
+            )
             sandbox = ToolSandbox()
             logger.info('本次将调用真实 LLM：model=%s', planner_llm.model)
         else:
