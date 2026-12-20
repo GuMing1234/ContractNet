@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
+import re
 from abc import ABC
 from typing import TYPE_CHECKING
 
 from contractnet.core.types import Artifact, Bid, Contract, LLMResponse, ToolCall
+from contractnet.tools.schema import tool_schemas
 
 if TYPE_CHECKING:
     from contractnet.llm.gateway import LLMGateway
@@ -21,6 +24,72 @@ if TYPE_CHECKING:
     from contractnet.tools.sandbox import ToolSandbox
 
 logger = logging.getLogger(__name__)
+
+_CODE_NODES = (
+    ast.Import,
+    ast.ImportFrom,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Assign,
+    ast.AnnAssign,
+    ast.AugAssign,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.If,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    ast.Return,
+    ast.Raise,
+    ast.Assert,
+    ast.Call,
+)
+
+
+def _unwrap_code_fence(text: str) -> str | None:
+    '''仅当整段内容被一对代码围栏完整包裹时，返回围栏内的正文。'''
+    lines = text.strip().splitlines()
+    if len(lines) < 3:
+        return None
+    if not lines[0].startswith('```') or lines[-1].strip() != '```':
+        return None
+    return '\n'.join(lines[1:-1])
+
+
+def _infer_artifact_type(content: str) -> str:
+    '''按产出内容推断 artifact_type：数据 > 代码 > 报告 > 普通文本。'''
+    text = (content or '').strip()
+    if not text:
+        return 'text'
+    candidate = _unwrap_code_fence(text) or text
+    for sample in (text, candidate):
+        try:
+            parsed = json.loads(sample)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        if isinstance(parsed, (dict, list)):
+            return 'data'
+    try:
+        tree = ast.parse(candidate)
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is not None and any(isinstance(node, _CODE_NODES) for node in ast.walk(tree)):
+        return 'code'
+    if re.match(r'^#{1,6}\s', candidate):
+        return 'report'
+    return 'text'
+
+
+def _prepare_artifact_content(content: str) -> tuple[str, str]:
+    '''推断 artifact_type；只有完整围栏包裹的代码或数据才提取正文。'''
+    artifact_type = _infer_artifact_type(content)
+    if artifact_type in ('code', 'data'):
+        unwrapped = _unwrap_code_fence(content)
+        if unwrapped is not None:
+            content = unwrapped
+    return content, artifact_type
 
 
 class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆子类
@@ -42,7 +111,8 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
         self._agent_id = agent_id
         self.name = name
         self.task_types = task_types  # '*' 表示通配（兜底 Agent）
-        self.tools = tools or []
+        self.tools = list(tools or [])
+        tool_schemas(self.tools)  # 构造期校验工具名，未知名字立即抛 ValueError
         self.llm = llm
         self.sandbox = sandbox
         self.memory = memory
@@ -83,18 +153,22 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
         '''
         #保留假实行，保证quickstart不退化
         if self.llm is None:
+            content = f'[{self.name}] 干完了：{contract.description}'
+            content, artifact_type = _prepare_artifact_content(content)
             return Artifact(
                 task_id=contract.task_id,
-                content=f'[{self.name}] 干完了：{contract.description}',
-                artifact_type='text',
+                content=content,
+                artifact_type=artifact_type,
             )
 
+        allowed_tools = self._allowed_tool_names(contract)
+        schemas = tool_schemas(allowed_tools)
         messages=self._build_messages(contract)
         steps=0
         last_content = ''
 
         while steps<contract.deadline_steps:
-            resp=self.llm.chat(messages,tools=None)
+            resp=self.llm.chat(messages,tools=schemas or None)
             last_content=resp.content
 
             if not resp.tool_calls:
@@ -103,7 +177,7 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             messages.append(self._assistant_message(resp))
 
             for call in resp.tool_calls:
-                content = self._run_tool(call)
+                content = self._run_tool(call, set(allowed_tools))
                 messages.append(
                     {
                         'role': 'tool',
@@ -113,20 +187,23 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
                 )
             steps +=1
 
+        content, artifact_type = _prepare_artifact_content(last_content)
         return Artifact(
             task_id=contract.task_id,
-            content=last_content,
-            artifact_type='text',
+            content=content,
+            artifact_type=artifact_type,
             quality=None,
         )
 
 
     #构造message
     def _build_messages(self, contract: Contract) -> list[dict]:
+        allowed_tools = self._allowed_tool_names(contract)
         system = (
             f'你是 {self.name}（agent_id={self.agent_id}）。\n'
             f'可接任务类型：{", ".join(self.task_types)}。\n'
-            f'可用工具：{", ".join(self.tools) or "无"}。\n'
+            f'可用工具：{", ".join(allowed_tools) or "无"}。\n'
+            '工具调用不超过 3 次。\n'
             '只输出最终结果，不要编造工具结果。'
         )
         if self.memory is not None:
@@ -154,6 +231,11 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             {'role': 'user', 'content': user},
         ]
 
+    def _allowed_tool_names(self, contract: Contract) -> list[str]:
+        '''返回本契约允许使用的工具名（self.tools 减去 forbidden_tools）。'''
+        forbidden = set(contract.constraints.forbidden_tools)
+        return [name for name in self.tools if name not in forbidden]
+
     @staticmethod
     def _assistant_message(resp: LLMResponse) -> dict:
         '''优先原样回填 raw_message；没有时按 OpenAI 格式重建。'''
@@ -177,8 +259,11 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             ]
         return message
 
-    def _run_tool(self, call: ToolCall) -> str:
+    def _run_tool(self, call: ToolCall, allowed_tools: set[str]) -> str:
         '''执行一次工具；任何失败都转成字符串，不抛给 ReAct 循环。'''
+        if call.name not in allowed_tools:
+            return f'Error: 工具 {call.name} 不在允许列表中'
+
         if call.args_error:
             return f'Error: {call.args_error}'
 

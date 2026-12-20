@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+import click
+import pytest
 from click.testing import CliRunner
 
 from contractnet import cli
-from contractnet.core.types import RunResult
+from contractnet.core.types import Artifact, RunResult
 
 
 class FakeGateway:
     instances: list['FakeGateway'] = []
 
     def __init__(self, **kwargs) -> None:
-        self.api_key = 'test-key'
-        self.base_url = 'https://opencode.ai/inference/go/openai/v1'
+        self.kwargs = kwargs
+        self.api_key = kwargs.get('api_key') or 'test-key'
+        self.base_url = kwargs.get('base_url') or 'https://opencode.ai/inference/go/openai/v1'
         self.model = kwargs.get('model') or 'fake-model'
         self.module = kwargs.get('module', 'default')
         self.session_id = 'fake-session'
@@ -29,6 +35,8 @@ def _clear_llm_env(monkeypatch) -> None:
         'CONTRACTNET_BASE_URL',
         'CONTRACTNET_MODEL',
         'CONTRACTNET_JUDGE_MODEL',
+        'CONTRACTNET_JUDGE_API_KEY',
+        'CONTRACTNET_JUDGE_BASE_URL',
         'CONTRACTNET_SESSION_ID',
     ):
         monkeypatch.delenv(key, raising=False)
@@ -88,13 +96,138 @@ def test_real_build_warns_missing_judge_and_logs_cost(tmp_path, monkeypatch, cap
     assert '本次将调用真实 LLM' in caplog.text
 
 
-def test_run_offline_prints_mode():
+def test_real_build_judge_can_use_its_own_key_and_endpoint(tmp_path, monkeypatch):
+    '''裁判可以连到与执行不同的服务商：CONTRACTNET_JUDGE_API_KEY / _BASE_URL 独立于执行侧。'''
+    monkeypatch.chdir(tmp_path)
+    _clear_llm_env(monkeypatch)
+    FakeGateway.instances.clear()
+    monkeypatch.setattr(cli, 'LLMGateway', FakeGateway)
+    monkeypatch.setenv('CONTRACTNET_JUDGE_MODEL', 'deepseek-chat')
+    monkeypatch.setenv('CONTRACTNET_JUDGE_API_KEY', 'judge-key-for-test')
+    monkeypatch.setenv('CONTRACTNET_JUDGE_BASE_URL', 'https://api.deepseek.com/v1')
+
+    cli.build_orchestrator(use_llm=True)
+
+    planner, agent, judge = FakeGateway.instances
+    assert judge.kwargs['model'] == 'deepseek-chat'
+    assert judge.kwargs['api_key'] == 'judge-key-for-test'
+    assert judge.kwargs['base_url'] == 'https://api.deepseek.com/v1'
+    assert planner.kwargs.get('api_key') is None, '执行侧不受裁判 key 影响'
+    assert agent.kwargs.get('base_url') is None, '执行侧不受裁判 base_url 影响'
+
+
+def test_real_build_judge_key_optional_falls_back_to_executor(tmp_path, monkeypatch):
+    '''只给了 CONTRACTNET_JUDGE_MODEL 时，api_key / base_url 传 None，由网关回落到执行侧。'''
+    monkeypatch.chdir(tmp_path)
+    _clear_llm_env(monkeypatch)
+    FakeGateway.instances.clear()
+    monkeypatch.setattr(cli, 'LLMGateway', FakeGateway)
+    monkeypatch.setenv('CONTRACTNET_JUDGE_MODEL', 'some-other-model')
+
+    cli.build_orchestrator(use_llm=True)
+
+    judge = FakeGateway.instances[2]
+    assert judge.kwargs.get('api_key') is None
+    assert judge.kwargs.get('base_url') is None
+
+
+def test_run_offline_prints_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(
         cli.main, ['run', '--offline', '写一个 hello world']
     )
 
     assert result.exit_code == 0
     assert '模式：离线假实现（--offline）' in result.output
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def export_root():
+    # Windows 沙箱里的 pytest 临时路径本身可达 230 字符，给任务文件名留出空间。
+    with TemporaryDirectory() as tmp:
+        yield Path(tmp)
+
+
+def test_out_creates_a_directory_per_trace(export_root):
+    runner = CliRunner()
+    out = export_root / '输出 目录' / 'results'
+    previous = set()
+    for goal in ('写一个 hello world', '实现二分查找'):
+        run = runner.invoke(cli.main, ['run', '--offline', '--out', str(out), goal])
+        assert run.exit_code == 0, run.output
+        current = set(out.iterdir())
+        assert previous < current
+        directory, = current - previous
+        previous = current
+        manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
+        assert manifest['trace_id'] == directory.name
+        assert f'[{directory.name}]' in run.output
+        assert str(directory) in run.output
+        assert manifest['success'] is True
+        assert len(manifest['artifacts']) == 4
+        for entry in manifest['artifacts']:
+            assert entry['filename'].startswith(entry['task_id'] + '.')
+            assert (directory / entry['filename']).read_bytes()
+
+
+def test_out_uses_returned_artifacts_and_keeps_original_types(export_root, monkeypatch):
+    extensions = {'code': '.py', 'data': '.json', 'report': '.md', 'text': '.txt', '其他': '.txt'}
+    artifacts = [
+        Artifact(
+            task_id=f'task_{i}', content=f'原始内容 {i}\n第二行\r\n', artifact_type=kind,
+            file_path='../不应创建.py',
+        )
+        for i, kind in enumerate(extensions)
+    ]
+    # 部分失败也保留已有成果物。这个调度器没有 store，导出只能读 RunResult。
+    result = RunResult(goal='测试', success=False, artifacts=artifacts)
+    orch = SimpleNamespace(run=lambda goal: result)
+    monkeypatch.setattr(cli, 'build_orchestrator', lambda use_llm: orch)
+    run = CliRunner().invoke(cli.main, ['run', '--offline', '--out', str(export_root), result.goal])
+
+    assert run.exit_code == 0, run.output
+    directory, = export_root.iterdir()
+    manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
+    assert manifest['success'] is False
+    for art, entry in zip(artifacts, manifest['artifacts'], strict=True):
+        filename = art.task_id + extensions[art.artifact_type]
+        assert entry['filename'] == filename
+        assert entry['artifact_type'] == art.artifact_type
+        assert entry['artifact_id'] == art.artifact_id
+        assert entry['quality'] is None
+        assert (directory / filename).read_bytes() == art.content.encode('utf-8')
+
+
+@pytest.mark.parametrize('bad_id', ['../outside', r'..\outside', 'task_1', 'manifest'])
+def test_out_rejects_invalid_or_colliding_names_without_partial_export(export_root, bad_id):
+    result = RunResult(goal='测试', artifacts=[
+        Artifact(task_id='task_1', artifact_type='data'),
+        Artifact(task_id=bad_id, artifact_type='data'),
+    ])
+    with pytest.raises(click.ClickException):
+        cli._export_artifacts(export_root, 'trace', result)
+    assert not list(export_root.iterdir())
+
+
+def test_out_never_overwrites_existing_runs(export_root):
+    directory = cli._export_artifacts(export_root, 'trace', RunResult(goal='空任务'))
+    manifest = directory / 'manifest.json'
+    original = manifest.read_bytes()
+    assert json.loads(original)['artifacts'] == []
+    with pytest.raises(click.ClickException, match='拒绝覆盖'):
+        cli._export_artifacts(export_root, 'trace', RunResult(goal='新任务', success=True))
+    assert manifest.read_bytes() == original
+
+
+def test_out_rejects_file_before_running(export_root):
+    path = export_root / 'existing.txt'
+    path.write_bytes(b'original')
+    run = CliRunner().invoke(cli.main, ['run', '--offline', '--out', str(path), '目标'])
+    assert run.exit_code == 2
+    assert '--out' in run.output
+    assert 'task.run' not in run.output
+    assert path.read_bytes() == b'original'
 
 
 def test_run_prints_fallback_mode(monkeypatch):

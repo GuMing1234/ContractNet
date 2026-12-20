@@ -134,3 +134,74 @@ def test_test_run_rejects_option_target(tmp_path):
 
     assert result.success is False
     assert result.error == "invalid_args"
+
+
+def test_for_task_isolates_workspaces(tmp_path):
+    base = make(tmp_path)
+    task_a = base.for_task("task_a")
+    task_b = base.for_task("task_b")
+
+    written = task_a.execute("file_write", {"path": "marker.txt", "content": "A"})
+    assert written.success is True
+    assert (tmp_path / "task_a" / "marker.txt").read_text(encoding="utf-8") == "A"
+    assert not (tmp_path / "task_b" / "marker.txt").exists()
+
+    assert task_a.execute("file_read", {"path": "marker.txt"}).content == "A"
+    assert task_b.execute("file_read", {"path": "marker.txt"}).error == "not_found"
+    assert (
+        task_b.execute("file_read", {"path": "../task_a/marker.txt"}).error == "path_out_of_bounds"
+    )
+    assert (
+        task_b.execute("file_read", {"path": str(tmp_path / "task_a" / "marker.txt")}).error
+        == "path_out_of_bounds"
+    )
+
+
+def test_code_run_uses_task_workspace(tmp_path):
+    task = make(tmp_path).for_task("task_a")
+    written = task.execute(
+        "file_write",
+        {"path": "solution.py", "content": "def add(a, b):\n    return a + b\n"},
+    )
+    assert written.success is True
+
+    result = task.execute(
+        "code_run",
+        {
+            "code": (
+                "import os, solution\n"
+                "assert solution.add(2, 3) == 5\n"
+                "print(os.getcwd())\n"
+                "print('W5_OK')\n"
+            ),
+            "language": "python",
+        },
+    )
+
+    assert result.success is True
+    lines = result.content.splitlines()
+    assert Path(lines[0].strip()).resolve() == (tmp_path / "task_a").resolve()
+    assert "W5_OK" in result.content
+
+
+def test_test_run_uses_task_workspace(tmp_path):
+    task = make(tmp_path).for_task("task_a")
+    task.execute(
+        "file_write",
+        {
+            "path": "test_solution.py",
+            "content": "def test_ok():\n    assert True\n",
+        },
+    )
+
+    result = task.execute("test_run", {"target": "test_solution.py"})
+
+    assert result.success is True
+    assert "1 passed" in result.content.lower()
+
+
+def test_for_task_rejects_unsafe_task_id(tmp_path):
+    base = make(tmp_path)
+    for bad in ("", "../escape", "a/b", "a\\b", "..", ".", "/abs"):
+        with pytest.raises(ValueError):
+            base.for_task(bad)

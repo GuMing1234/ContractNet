@@ -25,6 +25,9 @@ python -X utf8 examples/quickstart.py  # 最小示例（不调模型，零成本
 # 零成本跑完整链路
 python -X utf8 -m contractnet.cli run --offline "写一个 hello world"
 
+# 同时保存本次运行的成果物
+python -X utf8 -m contractnet.cli run --offline --out workspace/out "写一个 hello world"
+
 # 接入真实 LLM（从项目根目录 .env 读取配置）
 python -X utf8 -m contractnet.cli run "写一个 hello world"
 ```
@@ -33,6 +36,10 @@ python -X utf8 -m contractnet.cli run "写一个 hello world"
 > `run` 会先打印「模式：真实 LLM / 降级假实现 / 离线假实现」，避免把假结果当成真成功。
 
 预期输出：4 个成果物，其中「Implement the core functionality」由 **Coder Agent** 执行。
+
+指定 `--out <目录>` 后，每次运行会生成独立的 `<目录>/<trace_id>/`，编号与终端日志一致。
+打开其中的 `manifest.json` 可以查看运行是否成功，以及每个任务的文件名、成果物 ID、类型和质量分。
+即使部分任务失败，仍会保存已返回的成果物。省略 `--out` 时不导出文件。
 
 ---
 

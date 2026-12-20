@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import json
 
 import pytest
 
@@ -11,6 +13,7 @@ from contractnet.core.types import (
     Artifact,
     Bid,
     Contract,
+    ContractConstraints,
     LLMResponse,
     ToolCall,
     ToolResult,
@@ -22,9 +25,11 @@ class FakeGateway:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = []
+        self.tools_calls = []
 
     def chat(self, messages, tools=None, **opts):
         self.calls.append(copy.deepcopy(messages))
+        self.tools_calls.append(copy.deepcopy(tools))
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -43,7 +48,7 @@ class FakeSandbox:
         return self.results.pop(0)
 
 
-def make_agent(*, responses, sandbox=None):
+def make_agent(*, responses, sandbox=None, tools=None):
     gateway = FakeGateway(responses)
     agent = BaseAgent(
         agent_id='agent_coder',
@@ -51,6 +56,7 @@ def make_agent(*, responses, sandbox=None):
         task_types=['code'],
         llm=gateway,
         sandbox=sandbox or FakeSandbox(),
+        tools=tools,
     )
     return agent, gateway
 
@@ -153,6 +159,7 @@ def test_execute_replays_two_tool_calls():
     agent, gateway = make_agent(
         responses=[make_response('', [c1, c2]), make_response('done')],
         sandbox=sandbox,
+        tools=['file_read', 'list_dir'],
     )
 
     artifact = agent.execute(make_contract(deadline_steps=3))
@@ -190,6 +197,7 @@ def test_execute_tool_error_is_fed_back():
     agent, gateway = make_agent(
         responses=[make_response('', [call]), make_response('adjusted')],
         sandbox=sandbox,
+        tools=['file_read'],
     )
 
     artifact = agent.execute(make_contract())
@@ -206,6 +214,7 @@ def test_execute_args_error_skips_sandbox():
     agent, gateway = make_agent(
         responses=[make_response('', [call]), make_response('done')],
         sandbox=sandbox,
+        tools=['file_read'],
     )
 
     artifact = agent.execute(make_contract())
@@ -225,6 +234,7 @@ def test_execute_stops_at_deadline():
     agent, gateway = make_agent(
         responses=[make_response('', [call]) for _ in range(5)],
         sandbox=sandbox,
+        tools=['file_read'],
     )
 
     artifact = agent.execute(make_contract(deadline_steps=2))
@@ -238,3 +248,116 @@ def test_execute_llm_error_propagates():
 
     with pytest.raises(LLMError):
         agent.execute(make_contract())
+
+
+@pytest.mark.parametrize(
+    ('content', 'expected_type', 'expected_content'),
+    [
+        ('def add(a, b):\n    return a + b', 'code', 'def add(a, b):\n    return a + b'),
+        (
+            '```python\ndef add(a, b):\n    return a + b\n```',
+            'code',
+            'def add(a, b):\n    return a + b',
+        ),
+        (
+            '```\nprint(1)\n```',
+            'code',
+            'print(1)',
+        ),
+        ('{"name": "todo", "items": []}', 'data', '{"name": "todo", "items": []}'),
+        ('```json\n{"name": "todo"}\n```', 'data', '{"name": "todo"}'),
+        ('[1, 2, 3]', 'data', '[1, 2, 3]'),
+        ('# 报告\n\n## 结论\n数据正常', 'report', '# 报告\n\n## 结论\n数据正常'),
+        (
+            '# 报告\n\n```python\nprint(1)\n```\n',
+            'report',
+            '# 报告\n\n```python\nprint(1)\n```\n',
+        ),
+        ('最终答案', 'text', '最终答案'),
+    ],
+)
+def test_artifact_content_and_type_inferred_from_content(content, expected_type, expected_content):
+    agent, _ = make_agent(responses=[make_response(content)])
+
+    artifact = agent.execute(make_contract())
+
+    assert artifact.artifact_type == expected_type
+    assert artifact.content == expected_content
+    if expected_type == 'code':
+        ast.parse(artifact.content)
+    elif expected_type == 'data':
+        json.loads(artifact.content)
+
+
+def test_unknown_tool_name_rejected_at_init():
+    with pytest.raises(ValueError):
+        BaseAgent('a1', 'Coder', ['code'], tools=['not_a_tool'])
+
+
+def test_execute_passes_filtered_tool_schemas():
+    agent, gateway = make_agent(
+        responses=[make_response('done')],
+        tools=['file_read', 'file_write', 'code_run'],
+    )
+    contract = make_contract(
+        constraints=ContractConstraints(forbidden_tools=['file_write'])
+    )
+
+    agent.execute(contract)
+
+    tools = gateway.tools_calls[0]
+    assert [tool['function']['name'] for tool in tools] == ['file_read', 'code_run']
+    assert all(tool['type'] == 'function' for tool in tools)
+
+
+def test_execute_passes_no_tools_when_all_filtered():
+    agent, gateway = make_agent(
+        responses=[make_response('done')],
+        tools=['file_read'],
+    )
+    contract = make_contract(
+        constraints=ContractConstraints(forbidden_tools=['file_read'])
+    )
+
+    agent.execute(contract)
+
+    assert gateway.tools_calls[0] is None
+
+
+@pytest.mark.parametrize(
+    ('agent_tools', 'forbidden', 'called'),
+    [
+        (['file_read', 'file_write'], ['file_write'], 'file_write'),
+        (['file_read'], [], 'file_write'),
+    ],
+)
+def test_unauthorized_tool_call_is_rejected(agent_tools, forbidden, called):
+    sandbox = FakeSandbox()
+    call = make_call('call_1', called, {'path': 'a.py'})
+    agent, gateway = make_agent(
+        responses=[make_response('', [call]), make_response('done')],
+        sandbox=sandbox,
+        tools=agent_tools,
+    )
+    contract = make_contract(
+        constraints=ContractConstraints(forbidden_tools=forbidden)
+    )
+
+    artifact = agent.execute(contract)
+
+    assert artifact.content == 'done'
+    assert sandbox.calls == []
+    tool_message = next(m for m in gateway.calls[1] if m['role'] == 'tool')
+    assert tool_message['tool_call_id'] == 'call_1'
+    assert tool_message['content'].startswith('Error:')
+    assert called in tool_message['content']
+
+
+def test_prompt_contains_tool_call_limit():
+    agent, gateway = make_agent(responses=[make_response('done')])
+
+    agent.execute(make_contract())
+
+    system = gateway.calls[0][0]
+    assert system['role'] == 'system'
+    assert '工具调用不超过 3 次' in system['content']

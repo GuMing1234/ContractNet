@@ -35,8 +35,8 @@ class StateStore:
     def events(self, trace_id: str | None = None) -> list[Event]:
         '''取出事件。给定 trace_id 时只返回该次执行产生的事件。
 
-        TODO(W4): Orchestrator 尚未调用 log_event，当前生产路径上事件列表恒为空，
-                  过滤逻辑本身已有单元测试覆盖。
+        ⚠️ Orchestrator 尚未调用 `log_event`，当前生产路径上事件列表恒为空；
+           过滤逻辑本身已有单元测试覆盖。接入归 W5（5.2）。
         '''
         if trace_id is None:
             return list(self._events)

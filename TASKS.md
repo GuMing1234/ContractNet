@@ -57,7 +57,7 @@
 | #   | 任务                                          | 负责人 | 状态   | 验收标准                                                   |
 | --- | --------------------------------------------- | ------ | ------ | ---------------------------------------------------------- |
 | 3.1 | `planner.py`：验证 LLM 分解真实路径（W1 已写，W3 收口） | 孙晶   | 已完成 | 真实 key 跑 `plan()`，记录解析通过率；坏 JSON/成环有降级；模板兜底保留 |
-| 3.2 | `agent.py`：假执行 → 无工具 ReAct（对话 + 解析） | 夏传祥 | 已完成 | 完成一轮 ReAct 对话/解析；`execute()` 异常转 FAILED；工具接口按冻结签名预留，工具接入随 W6 |
+| 3.2 | `agent.py`：假执行 → 无工具 ReAct（对话 + 解析） | 夏传祥 | 已完成 | 完成一轮 ReAct 对话/解析；`execute()` 异常转 FAILED；工具接口按冻结签名预留，工具接入已在 W5（5.1）完成 |
 | 3.3 | `llm/gateway.py`：只读环境变量 → 带重试与超时 | 张哲闻 | 已完成 | 网络抖动自动重试；Key 只读环境变量，不硬编码               |
 | 3.4 | `auctioneer.py`：第一个匹配 → 加权评分        | 郭精蕾 | 已完成 | 加权评分 + 确定性 tie-break；能说清权重怎么来的            |
 | 3.5 | `quality_gate.py`：永远 pass → 三层校验       | 贺之瀚 | 已完成 | L1/L2 短路（L3 占位 W6）；能拦住一个故意做坏的成果物；无裁判时 score=None |
@@ -81,7 +81,7 @@
 >
 > - **4.1 已完成**：#57（CI 工作流）+ `dev` Ruleset（Require PR、1 approve、Code Owners、status check `test`、仅 squash、linear history、禁 force push 与删除、Bypass 留空）。实测：直接 push `dev` 被拒（GH013，同时报「必须走 PR」与「Required status check "test" is expected」）；故意改坏的 PR #58 试合并被拒（`Required status check "test" is failing`）。
 > - **4.2 已完成**：#60 线程池与主循环并发、#61 单任务超时与 `cancel()`、#62 `BaseAgent.set_busy`、#63 submit 前置 busy 与 Agent 互斥。并发行为测试 6 个，全量 `239 passed, 1 skipped`（CI 上无 skip）。
-> - `dev → main` 由 #64 合并。
+> - `dev → main` 由 #66 合并（替代因历史 squash 分叉冲突而关闭的 #64）。
 
 | #   | 任务                                                        | 负责人 | 状态   | 验收标准                                              |
 | --- | ----------------------------------------------------------- | ------ | ------ | ----------------------------------------------------- |
@@ -92,14 +92,87 @@
 
 ---
 
-## W5–W10 · 期末前排期（压缩）
+## W5 · 工具链与落盘（2026-12-14 ~ 12-20）
+
+> **排期原则**：12/14–01/03 是期末前时间最充裕的窗口，重活集中在这里；1 月期末周只收尾，不新增功能。
+>
+> **2026-12-13 决定的口径**：
+>
+> - 工具链放 **W5**（`04-design.md` §6.2 的 Agent 行原写「W6 接入」，由 5.5 一并改掉）
+> - QG 的 `max_tokens` 被当成字符上限的 bug（W3 发现）也放 **W5**
+> - `main` 的 ruleset 保持现状不动（与 `dev` 的差异记录在 `docs/weekly/W4.md`）
+> - 5.1 / 5.2 的接口已定稿（见本节「接口定稿」）；`code_run` 按 task 隔离目录与 5.6（`artifact_type` 按内容给）一并排入 W5
+>
+> **负责人按模块归属预填，需本人在群里确认认领后再改状态。**
+
+> **2026-12-20 状态（W5 会后）**：组会到场 7/8，R6 贺之瀚缺席。5.1、5.2、5.3、5.5、5.6 已完成，W5 完成率 5/6（83.3%）；验收与遗留见 [W5 周记录](docs/weekly/W5.md)。5.4 已接收 R1 / R4 / R5 / R7 / R8 五份记录；R2、R6 待补，R3 的 #88 需撤回后修订重交（见 #89），本项继续「进行中」，W6 汇总定稿。
+
+| #   | 任务                                                      | 负责人               | 状态   | 验收标准                                                     |
+| --- | --------------------------------------------------------- | -------------------- | ------ | ------------------------------------------------------------ |
+| 5.1 | Agent 工具链：`chat(tools=...)` + 真调 sandbox            | 夏传祥 R4 + 张哲闻 R5 | 已完成 | 真跑一次工具调用并贴日志；权限矩阵在 `execute()` 前生效；`code_run` 按 `<workspace>/<task_id>/` 隔离（见接口定稿）；`set(TOOL_SCHEMAS) == set(ToolSandbox()._handlers())` 测试通过 |
+| 5.2 | 成果物落盘：StateStore 注入 + `--out`                     | 宋旭涛 R1 + 贺持 R7   | 已完成 | `run --out <dir>` 跑完能看到产物文件；`store` 真的被写入；每次 run 一个 `<out>/<trace_id>/` 子目录，文件名只用 `task_id`，扩展名按 `artifact_type` 映射、以 `manifest.json` 为准 |
+| 5.3 | QG bug：`max_tokens`（5000 token）被当成字符上限          | 贺之瀚 R6            | 已完成 | 长产出不再被误判失败；补一条回归测试                         |
+| 5.4 | 对照检查启动（我们 vs 参考实现）                          | 全员，R1 汇总        | 进行中 | 差异清单初稿进 `docs/`，每人至少一条；**不得复制参考实现代码** |
+| 5.5 | 文档口径修正：§6.2 三行 + 工具链 W5/W6 口径              | 宋旭涛 R1            | 已完成 | §6.2 与代码一致（Orchestrator / StateStore / Agent 三行）；`artifact_type` 与 QG `kind` 的映射表落在 §3.6 旁 |
+| 5.6 | `Artifact.artifact_type` 按产出内容推断   | 夏传祥 R4            | 已完成 | 产出代码时 `artifact_type='code'`，落盘出现 `.py`；补一条测试 |
+
+### 接口定稿（2026-12-13 通知，24 小时异议期）
+
+**① 工具 schema**
+
+- `tools/schema.py`（R5 新增）：`TOOL_SCHEMAS` + `tool_schemas(names)`，未知名字抛 `ValueError`
+- 参数只留 sandbox 真正会读的：`file_read(path)` / `file_write(path, content)` / `list_dir(path)` /
+  `code_run(code, language)` / `test_run(target)`
+- 六个资源上限**全部不进 schema**：`cwd`、`timeout`、`max_output_chars`、`max_bytes`、`max_depth`、
+  `max_file_write_bytes` —— 统一由 `SandboxLimits` 控制，模型不可覆盖
+- 权限过滤放 Agent（R4）：传 `tools` 前按 `self.tools` − `forbidden_tools` 过滤；
+  收到 `tool_call` 再校验一次，不在权限内就回填 `Error`（现在没有这道）
+- `names` 校验放 `BaseAgent.__init__`，不要等第一次 `chat()` 才抛
+- `required_tools` 在竞标阶段**已经是硬门槛**（Auctioneer 阶段 1），执行侧不做强制校验；
+  `forbidden_tools` 目前无人使用，本次由 Agent 侧过滤
+- 必加测试：`set(TOOL_SCHEMAS) == set(ToolSandbox()._handlers())`
+
+**② `code_run` 的工作目录**（不修则集成真跑必踩）
+
+- 现状：`file_write` 落在 workspace 根，`code_run` 跑在临时子目录 →
+  模型「先写 `solution.py` 再 `import`」必然 `ModuleNotFoundError`；而 `test_run` 的 cwd 是根，更迷惑
+- 定：每个 task 一个子目录 `<workspace>/<task_id>/`，`file_write` / `code_run` / `test_run` 都以它为根
+- `ToolSandbox.execute(tool_name, args)` 是**冻结签名**，不要改；
+  改为派发时给 agent 换一个 workspace 指向该子目录的 sandbox 实例
+
+**③ 落盘**
+
+- `--out` 是目录，每次 run 一个子目录 `<out>/<trace_id>/`（不再「不清空 + 覆盖」）
+- 文件名只用 `task_id`（**不要用 `artifact.file_path`**）；内容文件 + `manifest.json`
+- 扩展名按 `artifact_type` 映射（`code→.py` / `data→.json` / `report→.md` / `text→.txt`），未知 → `.txt`；
+  不看 `file_path` 后缀；`manifest` 记真实 `artifact_type`，读者以 `manifest` 为准
+- 落盘放 CLI（R1），数据只从 `RunResult.artifacts` 取，**不要再从 store 读一遍**
+- store 保持内存；R7 确认 `save_artifact` 的返回与重复保存行为
+- `artifact_type`（内容形态）与 QG 的 `kind`（校验方式）含义不同，映射表放 `04-design.md` §3.6 旁
+
+**④ 成本提醒**
+
+接上工具后单任务循环上限是 `contract.deadline_steps = 15`（不是 `constraints.max_steps`），
+5 个任务最坏 75 次付费调用。周四集成真跑按这个算预算；
+prompt 里加「工具调用不超过 3 次」软约束（R4）。
+
+**W5 不做**（顺延）：重规划、冲突检测 / 解决、死锁防护、门控 L3（W6）；Tracer 真打点、Dashboard、评估 / 基线（W7）。
+
+**已知遗留（不进 W5，但要记着）**：
+
+- `Tracer.span` 用实例 `_depth` 做缩进，并发下日志缩进错乱（只影响观感；R8，W7 真打点时处理）
+- `LLMGateway.usage_by_module` 是 read-modify-write，并发下 token 统计可能少记（R5；5.1 真跑时顺手观察）
+- `AgentMemory.performance()` 遍历时 `record` 追加，可能漏读（R7；登记未改）
+
+---
+
+## W6–W10 · 期末前排期（压缩）
 
 > 12/14–01/03 是期末前时间最充裕的窗口，原 W4–W8 的重活集中压在这里；
 > 1 月期末周（W8–W9）只做文档收尾、Demo 与 buffer，不排新功能。
 
 | 阶段 | 时间            | 主要内容                                                        | 关键交付                                             | 负荷 |
 | ---- | --------------- | --------------------------------------------------------------- | ---------------------------------------------------- | ---- |
-| W5   | 12/14–12/20     | ① Agent 工具链：`chat(tools=...)` + 真调 sandbox；② 成果物落盘：StateStore 注入 + `--out`；③ 对照检查启动 | 能真调工具；跑完能看到产物；差异清单初稿             | 重   |
 | W6   | 12/21–12/27     | 重规划（重建 DAG + 下游依赖改接）+ 冲突检测 / 解决 + 死锁防护   | 能制造失败并正确降级；对照清单定稿                   | 重   |
 | W7   | 12/28–01/03     | Tracer 5 模块真打点 + Dashboard / trace 回放 + 评估框架与第一张基线对比表 | 能从 trace 回放一次失败任务；第一张对比表            | 重   |
 | W8   | 01/04–01/10（期末） | 文档收尾 + Demo 脚本（只修不增）                                | 新人 30 分钟能跑起来                                 | 轻   |
@@ -107,6 +180,21 @@
 | W10  | 01/18 起（期末）    | buffer                                                          | 只处理阻塞项                                         | 轻   |
 
 > 若 W7 的评估 / 基线滑期，整体后移到 W8，文档与 Demo 顺延到 W9；**期末周不新增功能**。
+
+### W6 · 12/21–12/27（12/20 组会按原计划认领）
+
+| # | 任务 | 负责人 | 状态 | 最小验收标准 |
+| --- | --- | --- | --- | --- |
+| 6.1 | Planner 失败重规划 | 孙晶 R2 | 进行中 | `replan(failed_task, reason)` 返回合法非空 DAG 与叶子 ID；失败或深度超限有明确结果 |
+| 6.2 | Orchestrator 应用重规划 | 宋旭涛 R1 | 进行中 | 原任务被替代后，下游依赖改接到替代叶子；成功与失败两条端到端路径都有测试，成功替代的整轮 `success=True` |
+| 6.3 | 上下游成果物传递 | 宋旭涛 R1、夏传祥 R4、张哲闻 R5、贺持 R7 | 进行中 | 上游通过门控并写入 Store 后，下游拿到 artifact ID 与所需内容，在自己的沙箱能导入上游独特函数并断言结果 |
+| 6.4 | 失败反馈与缓存重试 | 夏传祥 R4、张哲闻 R5、宋旭涛 R1 | 进行中 | 语义拒绝原因进入下一次请求，重试确有新响应；耗尽后进入重规划或明确终止；Windows Python/Bash 问题有复测 |
+| 6.5 | 冲突检测及消解 | 贺持 R7、宋旭涛 R1 | 进行中 | 按设计覆盖文件写、依赖违规、死锁、接口与语义五类冲突；`Resolution` 定稿，先做前三类确定性用例，再扩展后两类；Orchestrator 应用策略并验证结果 |
+| 6.6 | 竞标与死锁防护 | 郭精蕾 R3、宋旭涛 R1、贺持 R7 | 进行中 | 替代任务正常重新竞标；ALL_BUSY 等待、等待环检测和有界失败退出可复现 |
+| 6.7 | QualityGate L3 影响校验 | 贺之瀚 R6（待补会确认）、贺持 R7 / 宋旭涛 R1 配合 | 待领 | 对已验收成果物的相容与冲突分别有用例；结构化结果交给消解流程，保留 L1/L2 短路和未评分 `score=None` |
+| 6.8 | 5.4 汇总与失败场景证据 | 宋旭涛 R1、朱亚全 R8、全员 | 进行中 | 补齐个人对照记录，按证据性质定稿；保存成功、失败恢复、冲突与死锁的测试结果，明确 W7 Tracer/Eval 依赖 |
+
+12/21 定跨模块接口（涉及冻结类型或签名按 24 小时通知）；12/22–23 实现和单测；12/24–25 统一集成；12/26 buffer；12/27 组会验收。R6 缺席，6.7 待补会确认。详细的联调边界与用例见 [W6 周计划](docs/weekly/W6.md)。
 
 ---
 
