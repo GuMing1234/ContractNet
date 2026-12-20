@@ -437,29 +437,6 @@ class OutputSpec(BaseModel):
 > ⚠️ **设计陷阱 D-04**：如果只实现 `json.loads` 分支，
 > 代码/文档产物的 L1 会全部走"跳过"或"异常"，等于**门控第一层形同虚设**。
 
-### `artifact_type` 与 `kind` 的关系（落盘用，W5）
-
-两者**含义不同，不要互相推导**：
-
-| 字段                     | 含义             | 取值                                   |
-| ------------------------ | ---------------- | -------------------------------------- |
-| `Artifact.artifact_type` | 内容的**形态**   | `text` / `code` / `data` / `report`    |
-| `OutputSpec.kind`        | L1 的**校验方式** | `json` / `python` / `text` / `binary`  |
-
-落盘扩展名按 `artifact_type` 映射（5.2）：
-
-| `artifact_type` | 扩展名 |
-| --------------- | ------ |
-| `code`          | `.py`  |
-| `data`          | `.json` |
-| `report`        | `.md`  |
-| `text`          | `.txt` |
-| 其他 / 未知     | `.txt` |
-
-> ⚠️ 扩展名**不看 `artifact.file_path` 的后缀**：该字段目前恒为 `None`，且属于模型可写字段，不能用来拼文件名。
-> ⚠️ `manifest.json` 记**真实的 `artifact_type`**，读者以 manifest 为准，不要用扩展名反推内容形态。
-> ⚠️ 5.6 已落地：`agent.py` 按产出内容推断 `artifact_type`（JSON 对象/数组 → `data`、AST 可解析出代码语句 → `code`、Markdown 标题 → `report`、其余 → `text`）。
-
 ## 3.7 Bid
 
 | 字段               | 类型      | 说明                                                   |
@@ -2118,7 +2095,6 @@ history(contract_id: str) -> list[Bid]
 # ── Agent ──
 bid(contract: Contract) -> Bid | None
 execute(contract: Contract) -> Artifact
-set_busy(busy: bool) -> None
 
 # ── Orchestrator ──
 run(goal: str) -> RunResult
@@ -2190,14 +2166,14 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | ---------------- | --------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Types            | `core/types.py`           | 可用         | 33 类；`ready_tasks` / `all_terminal` / `update_status` 已实现；`update_status` 按 `ALLOWED_TRANSITIONS` 校验（W3 新增）；`Task.status` 仍为公开字段，可直接赋值绕过（W4）；转移测试见 `tests/test_task_transitions.py`                                                                                  |
 | Planner          | `core/planner.py`         | 可用         | LLM 主路径 + 规则兜底已实现（W1 写完）：四道后处理校验（越界 / 自依赖过滤、数量补齐与截断、环检测、`task_type` 归一化），任何一步异常回落模板；坏 JSON / 代码围栏 / 成环均有单测（`tests/test_planner.py`）；`replan` 未实现（W5）；真实 key 的解析通过率记录尚未入库（3.1 收口） |
-| Auctioneer       | `core/auctioneer.py`      | 可用         | W3：按加权分授标（分数 → 精确匹配 → `agent_id` 三级 tie-break）；capability 由仲裁方现算、通配整体 ×0.85，不采信 `Bid.capability`；`_history` / `_scores` 的读写已加锁（W5）                                                                                                                                                     |
-| Agent            | `core/agent.py`           | 可用         | 5.1/5.6：`execute` 走 ReAct，`chat` 传按 `self.tools − contract.constraints.forbidden_tools` 过滤后的 tool schema；构造期校验工具名；`tool_call` 二次权限校验，越权回填 `Error` 且不调用沙箱；prompt 含「工具调用不超过 3 次」软约束；`raw_message` 原样回填、tool 消息带 `tool_call_id`、`args_error` 不进沙箱、工具异常转 `Error:` 回填；`artifact_type` 按内容推断；`quality=None`；`is_busy` 只读，`set_busy` 由 Orchestrator 单一写方（ADR-10，#62）；`bid` 仍返回固定值 |
-| Orchestrator     | `core/orchestrator.py`    | 可用         | 线程池并发主循环（`max_concurrent` 生效）；单任务超时只标记、不终止线程；`cancel()` 已实现（置取消事件 + `cancel_futures`）；竞标与置 busy 在 `_award_lock` 内（ADR-10，#63）；`status()` 仍是 W7 桩；无竞标按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH / TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled） |
+| Auctioneer       | `core/auctioneer.py`      | 可用         | W3：按加权分授标（分数 → 精确匹配 → `agent_id` 三级 tie-break）；capability 由仲裁方现算、通配整体 ×0.85，不采信 `Bid.capability`；`history` 未加锁（W4）                                                                                                                                                     |
+| Agent            | `core/agent.py`           | 最小实现可用 | `execute` 已实现无工具 ReAct：`raw_message` 原样回填、tool 消息带 `tool_call_id`、`args_error` 不进沙箱、工具异常转 `Error:` 回填、`finally` 释放 `is_busy`、`quality=None`；**`chat` 当前 `tools=None`，真实调用只走单轮问答，工具调用路径由单测覆盖，W6 接入**；`bid` 仍返回固定值（W3） |
+| Orchestrator     | `core/orchestrator.py`    | 骨架         | 串行主循环；`cancel`（W4）、`status`（W7）为桩；无竞标已按 `AuctionResult` 分流（ALL_BUSY 等待、NO_MATCH/TOOLS_MISSING 直接 IMPOSSIBLE、DECLINED 放宽一次；全忙超限 stalled）                                                                                                                                    |
 | QualityGate      | `core/quality_gate.py`    | 可用         | L1 已实现（按 `OutputSpec.kind` 分派：json / python / text / binary）；L2 已实现（调裁判，异常 fail-closed，无裁判时 `score=None` 不冒充）；L3 占位（W6）；`judge_client` 别名破坏冻结签名的问题已由 #53 修复（合并后 `main` 全绿） |
 | ConflictResolver | `core/conflict.py`        | 骨架         | `detect` 恒返回 `[]`；`resolve` 未实现（W6），返回标注待 `Resolution`                                                                                                                                                                                                                                          |
 | ToolSandbox      | `tools/sandbox.py`        | 可用         | 工具分发、路径越界/符号链接、超时、输出截断、写入上限已实现；权限仍由 Agent 侧过滤                                                                                                                                                                                                                                     |
 | LLMGateway       | `llm/gateway.py`          | 可用         | `complete` / `chat` 已实现；重试、超时、`.env`、缓存/回放、预算、token 归因已覆盖                                                                                                                                                                                                                                |
-| StateStore       | `memory/store.py`         | 可用         | 内存实现。CLI 注入 StateStore，Orchestrator 在回收成果物时调用 `save_artifact`（#70）。`run --out` 从 `RunResult.artifacts` 导出内容文件和 `manifest.json`（5.2）。生产路径尚未调用 `log_event`。测试见 `tests/test_store.py`、`tests/test_cli.py`。 |
+| StateStore       | `memory/store.py`         | 可用         | 内存实现；`log_event(e: Event)` 已收口；存取 / 事件过滤测试见 `tests/test_store.py`；生产路径暂无事件写入方（W4）                                                                                                                                                                                                  |
 | Tracer           | `observability/tracer.py` | 可用         | `span` 已实现；`record_metric` 为桩（W8）                                                                                                                                                                                                                                                                          |
 | AgentMemory      | `memory/agent_memory.py`  | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7                                                                                                                                                                               |
 | EventBus         | `core/event_bus.py`       | 可用         | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期                                                                                                                                                                                                                                                       |
@@ -2380,8 +2356,6 @@ print('ok')
 不含：冲突检测、回放、Dashboard、对比基线。
 
 ## 14.2 阶段交付物
-
-> 下表为初始里程碑；12 月期末前压缩排期以 [TASKS.md 的 W4–W10](../TASKS.md) 为准。W4 已完成 CI 与并发，W5 已完成工具链与落盘，W6 按任务板推进重规划、冲突、死锁及 L3。W7 进入 Tracer、回放及评估基线，期末周仅收尾。
 
 | 周  | 交付物                 | 硬标准                                 |
 | --- | ---------------------- | -------------------------------------- |
