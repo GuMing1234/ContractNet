@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import TYPE_CHECKING
 
 from contractnet.config import ScoringWeights, load_scoring_weights
@@ -51,10 +52,11 @@ class Auctioneer:
         # 权重从 config 读（§11）：CONTRACTNET_W_CAPABILITY / _COST / _CONFIDENCE。
         # 显式传入优先，便于测试与消融实验固定口径；不传则「环境变量 > .env > 默认值」。
         self.weights = weights or load_scoring_weights()
+        # 保护 _history / _scores 的读写：锁内只做内存操作，不包 agent.bid()。
+        self._lock = threading.Lock()
         self._history: dict[str, list[Bid]] = {}
         # 复盘用：契约 → {agent_id: 仲裁方实打的分}。不与 Bid 混存，
         # Bid 里的 capability 保留 Agent 的自报值，两者的差额正是「自评是否虚高」的证据。
-        # TODO(W4): 与 _history 一起加锁 —— 线程池上线后多线程同时写会丢数据。
         self._scores: dict[str, dict[str, float]] = {}
 
     def auction(self, contract: Contract, agents: list[BaseAgent]) -> AuctionResult:
@@ -92,7 +94,8 @@ class Auctioneer:
                 )
 
         bids = [bid for agent in idle if (bid := agent.bid(contract)) is not None]
-        self._history.setdefault(contract.contract_id, []).extend(bids)
+        with self._lock:
+            self._history.setdefault(contract.contract_id, []).extend(bids)
 
         bidder_ids = {bid.agent_id for bid in bids}
         for agent in idle:
@@ -116,7 +119,8 @@ class Auctioneer:
 
         by_id = {agent.agent_id: agent for agent in agents}
         scores = self._rank(bids, by_id, contract)
-        self._scores.setdefault(contract.contract_id, {}).update(scores)
+        with self._lock:
+            self._scores.setdefault(contract.contract_id, {}).update(scores)
 
         # 排序键：分数 → 精确匹配 → agent_id。第三项不是装饰：两个完全相同的
         # 精确匹配 Agent 同分时，只靠前两项胜负会取决于 agents 列表顺序。
@@ -260,6 +264,7 @@ class Auctioneer:
     def history(self, contract_id: str) -> list[Bid]:
         '''某次契约收到的全部出价，跨重试轮次累计（用于复盘与调试）。
 
-        TODO(W4): 并发改造前需加锁，否则多线程同时 extend 会串数据。
+        读取与写入共用同一把锁；返回副本，调用方修改它不影响内部历史。
         '''
-        return list(self._history.get(contract_id, []))
+        with self._lock:
+            return list(self._history.get(contract_id, []))

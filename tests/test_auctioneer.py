@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from contractnet.config import ScoringWeights
@@ -41,6 +44,28 @@ class SilentAgent(BaseAgent):
 
     def bid(self, contract: Contract):
         return None
+
+
+class _SlowHistoryList(list):
+    '''把 extend 拉长，稳定暴露两个线程同时进入写入临界区。'''
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._probe_lock = threading.Lock()
+        self.active = 0
+        self.overlapped = False
+
+    def extend(self, bids: list[Bid]) -> None:
+        with self._probe_lock:
+            self.active += 1
+            if self.active > 1:
+                self.overlapped = True
+        try:
+            time.sleep(0.1)
+            super().extend(bids)
+        finally:
+            with self._probe_lock:
+                self.active -= 1
 
 
 # ──────────────────────────────────────────────
@@ -267,3 +292,32 @@ def test_declined_diagnosis_survives_weighted_path():
 
     assert res.winner is None
     assert res.winner_score is None, '没评分时必须是 None，不能拿 0 冒充（ADR-04）'
+
+
+def test_history_write_is_serialized_under_concurrent_auctions():
+    '''并发 auction() 时，两个线程不能同时进入 _history.extend。'''
+    auctioneer = Auctioneer(ScoringWeights())
+    contract = make_contract('code')
+    probe = _SlowHistoryList()
+    auctioneer._history[contract.contract_id] = probe
+    start = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def worker(index: int) -> None:
+        try:
+            start.wait(timeout=5)
+            auctioneer.auction(contract, [BaseAgent(f'a{index}', 'Coder', ['code'])])
+        except Exception as exc:  # noqa: BLE001 - 线程异常要带回主线程断言
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert not any(thread.is_alive() for thread in threads)
+    assert probe.overlapped is False, '两个线程同时进入了 _history.extend'
+    assert len(auctioneer.history(contract.contract_id)) == 2
+    assert sorted(auctioneer._scores[contract.contract_id]) == ['a0', 'a1']
