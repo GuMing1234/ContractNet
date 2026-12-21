@@ -271,3 +271,70 @@ def test_llm_planned_dag_can_run_through_orchestrator():
     assert result.metrics['total_tasks'] == 4
     assert result.metrics['done'] == 4
     assert result.metrics['failed'] == 0
+# ──────────────────────────────────────────────
+# ④-⑤ 计算 depth
+# ──────────────────────────────────────────────
+def test_build_dag_calculates_depth_from_dependencies():
+    '''深度取决于依赖层级，与任务在数组里的下标无关。'''
+    specs = [
+        {'description': 'A', 'task_type': 'code', 'dependencies': []},
+        {'description': 'B', 'task_type': 'code', 'dependencies': []},
+        {'description': 'C', 'task_type': 'code', 'dependencies': [0, 1]},
+        {'description': 'D', 'task_type': 'code', 'dependencies': [0]},
+        {'description': 'E', 'task_type': 'code', 'dependencies': [2, 3]},
+    ]
+
+    dag = Planner()._build_dag('目标', specs)
+
+    depths = {task.description: task.depth for task in dag.tasks.values()}
+    assert depths == {'A': 0, 'B': 0, 'C': 1, 'D': 1, 'E': 2}
+
+
+def test_build_dag_starts_at_base_depth():
+    '''重规划继承深度：base_depth=2 时根为 2、子为 3。'''
+    specs = [
+        {'description': 'A', 'task_type': 'code', 'dependencies': []},
+        {'description': 'B', 'task_type': 'code', 'dependencies': [0]},
+    ]
+
+    dag = Planner()._build_dag('目标', specs, base_depth=2)
+
+    depths = {task.description: task.depth for task in dag.tasks.values()}
+    assert depths == {'A': 2, 'B': 3}
+
+
+def test_build_dag_depth_handles_forward_dependency():
+    '''依赖指回前面下标时也要算对：_clean_specs 只清越界/自依赖，不保证索引递增。'''
+    specs = [
+        {'description': 'A', 'task_type': 'code', 'dependencies': [1]},
+        {'description': 'B', 'task_type': 'code', 'dependencies': []},
+    ]
+
+    dag = Planner()._build_dag('目标', specs)
+
+    depths = {task.description: task.depth for task in dag.tasks.values()}
+    assert depths == {'B': 0, 'A': 1}
+
+
+def test_build_dag_rejects_negative_base_depth():
+    specs = [{'description': 'A', 'task_type': 'code', 'dependencies': []}]
+
+    with pytest.raises(ValueError):
+        Planner()._build_dag('目标', specs, base_depth=-1)
+
+
+def test_build_dag_cycle_raises_instead_of_hanging():
+    '''两节点互指：必须抛错，不能无限递归。'''
+    specs = [
+        {'description': 'A', 'task_type': 'code', 'dependencies': [1]},
+        {'description': 'B', 'task_type': 'code', 'dependencies': [0]},
+    ]
+
+    with pytest.raises(ValueError):
+        Planner()._build_dag('目标', specs)
+
+
+def test_plan_populates_depth_end_to_end():
+    '''走完整 plan()：LLM 图与模板图都要带上 depth。'''
+    assert [t.depth for t in plan_with(GOOD_JSON).tasks.values()] == [0, 1, 2, 2]
+    assert [t.depth for t in Planner().plan('随便一个目标').tasks.values()] == [0, 1, 2, 2]

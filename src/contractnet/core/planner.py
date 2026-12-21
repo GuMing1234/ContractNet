@@ -315,9 +315,24 @@ class Planner:
         return 'code'
 
     # ──────────────────────────────────────────
-    # ⑤ 组装 TaskDAG：数组下标 → 真实 task_id
+    # ⑤ 组装 TaskDAG：数组下标 → 真实 task_id，并计算 depth
     # ──────────────────────────────────────────
-    def _build_dag(self, goal: str, specs: list[dict]) -> TaskDAG:
+    def _build_dag(self, goal: str, specs: list[dict], *, base_depth: int = 0) -> TaskDAG:
+        '''把 specs 组装成 TaskDAG，并就地算好每个任务的 depth（§5.1 后处理第 5 步）。
+
+        depth 口径：根任务 = base_depth；其他任务 = 最深的前置任务 + 1。
+        base_depth 留给重规划继承：replan 传 failed_task.depth + 1，新子任务从原任务的
+        下一层算起，不需要事后统一加偏移（加两次会让深度指数膨胀、提前撞上限）。
+
+        ⚠️ depends_on 里指向图外的 id 直接跳过：这里只保证 depth 算得出来，不负责报错；
+           「依赖缺失视为未就绪」由 TaskDAG.ready_tasks 负责，两处语义不同，别混用。
+        ⚠️ 检出环抛 ValueError，表示图不合法；抛出即整次构建作废，无需回滚 visiting。
+        ⚠️ goal 只是 TaskDAG 的调试标签，全仓没有读它的生产代码；
+           重规划传入被替代任务的描述即可，不要为它去缓存 plan() 的状态。
+        '''
+        if base_depth < 0:
+            raise ValueError(f'base_depth 不能小于 0：{base_depth}')
+
         dag = TaskDAG(goal=goal)
         tasks = [
             Task(description=spec['description'], task_type=spec['task_type'])
@@ -329,8 +344,41 @@ class Planner:
         ids = [task.task_id for task in tasks]
         for index, spec in enumerate(specs):
             tasks[index].depends_on = [
-                ids[dep] for dep in spec['dependencies'] if 0 <= dep < len(ids)
+                ids[dep]
+                for dep in spec['dependencies']
+                if 0 <= dep < len(ids)
             ]
+
+        # 记忆化递归：同一节点只算一次（菱形依赖不会重复下沉），成环立即抛出。
+        depths: dict[str, int] = {}
+        visiting: set[str] = set()
+
+        def assign_depth(task_id: str) -> int:
+            if task_id in depths:
+                return depths[task_id]
+            if task_id in visiting:
+                raise ValueError(f'构建 TaskDAG 时检测到环：{task_id}')
+
+            visiting.add(task_id)
+            task = dag.tasks[task_id]
+            dependency_depths = [
+                assign_depth(dep)
+                for dep in task.depends_on
+                if dep in dag.tasks
+            ]
+
+            if dependency_depths:
+                task.depth = max(base_depth, max(dependency_depths) + 1)
+            else:
+                task.depth = base_depth
+
+            visiting.remove(task_id)    # 只有算完才移除；抛出时整次构建作废，无需回滚
+            depths[task_id] = task.depth
+            return task.depth
+
+        for task_id in ids:
+            assign_depth(task_id)
+
         return dag
 
     # ──────────────────────────────────────────
