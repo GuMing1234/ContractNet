@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -19,6 +20,7 @@ from contractnet.core.types import (
     ToolResult,
 )
 from contractnet.llm.gateway import LLMError
+from contractnet.tools.sandbox import ToolSandbox
 
 
 class FakeGateway:
@@ -145,6 +147,197 @@ def test_execute_without_tools_returns_artifact():
     assert artifact.quality is None
     assert [m['role'] for m in gateway.calls[0]] == ['system', 'user']
     assert contract.description in gateway.calls[0][1]['content']
+
+
+def input_row(artifact_id, kind='text'):
+    suffix = 'py' if kind == 'code' else 'txt'
+    return {
+        'artifact_id': artifact_id,
+        'task_id': 'parent',
+        'artifact_type': kind,
+        'path': f'inputs/{artifact_id}.{suffix}',
+    }
+
+
+def read_result(content, *, success=True, truncated=False):
+    return ToolResult(tool_name='file_read', success=success, content=content, truncated=truncated)
+
+
+def test_input_prompt_reads_only_requested_files_and_isolates_consecutive_tasks():
+    rows = [input_row(key) for key in ('art_two', 'art_other', 'art_one')]
+    manifest = read_result(json.dumps({'artifacts': rows}))
+    sandbox = FakeSandbox([
+        manifest, read_result('第一份正文'), read_result('第二份正文'),
+        manifest, read_result('下一任务的正文'),
+    ])
+    agent, gateway = make_agent(
+        responses=[make_response('done'), make_response('done')],
+        tools=['file_read'], sandbox=sandbox,
+    )
+    agent.execute(make_contract(input_artifacts=['art_one', 'art_two', 'art_one']))
+    agent.execute(make_contract(task_id='task_2', input_artifacts=['art_other']))
+
+    first, second = (messages[1]['content'] for messages in gateway.calls)
+    assert 'inputs/manifest.json' in first
+    assert '无需重复读取' in first
+    assert all(field in first for field in ('artifact_id', 'task_id', 'artifact_type', 'path'))
+    assert 'art_one' in first and 'art_two' in first and 'art_other' not in first
+    assert '第一份正文' in first and '第二份正文' in first
+    assert 'code_run' not in first
+    assert '下一任务的正文' in second and '第一份正文' not in second and 'art_two' not in second
+    assert [args['path'] for _, args in sandbox.calls] == [
+        'inputs/manifest.json', 'inputs/art_one.txt', 'inputs/art_two.txt',
+        'inputs/manifest.json', 'inputs/art_other.txt',
+    ]
+    assert len(gateway.calls) == 2
+    assert all(name == 'file_read' for name, _ in sandbox.calls)
+
+
+def test_tester_prompt_explains_python_import_only_when_execution_is_allowed():
+    gateway = FakeGateway([make_response('done'), make_response('done')])
+    manifest = read_result(json.dumps([input_row('art_source', 'code')]))
+    source = read_result('def unique_function(): return 42')
+    tester = BaseAgent(
+        'tester', 'Tester', ['test'],
+        llm=gateway,
+        sandbox=FakeSandbox([manifest, source, manifest, source]),
+        tools=['file_read', 'code_run'],
+    )
+    for forbidden in ([], ['code_run']):
+        contract = make_contract(
+            task_type='test',
+            description='验证上游函数',
+            input_artifacts=['art_source'],
+            constraints=ContractConstraints(forbidden_tools=forbidden),
+        )
+        tester.execute(contract)
+
+    enabled, restricted = (messages[1]['content'] for messages in gateway.calls)
+    assert 'code_run' in enabled and 'inputs.art_source' in enabled
+    assert 'art_abc' not in enabled
+    assert 'inputs/manifest.json' in restricted
+    assert 'inputs.art_source' not in restricted
+    assert 'code_run(' not in restricted
+
+
+@pytest.mark.parametrize(
+    ('results', 'reason'),
+    [
+        ([read_result('Error: 文件不存在', success=False)], 'manifest.json'),
+        ([read_result('invalid JSON')], 'manifest.json'),
+        ([read_result('{}')], '成果物列表'),
+        ([read_result('[]', truncated=True)], '截断'),
+        ([read_result(json.dumps([input_row('other')]))], 'art_one'),
+        ([read_result(json.dumps([input_row('art_one')] * 2))], '重复'),
+        ([read_result('[{"artifact_id": "art_one"}]')], '信息不完整'),
+        ([read_result(json.dumps([dict(input_row('art_one'), path='inputs/../other')]))], '路径'),
+    ],
+)
+def test_invalid_input_manifest_never_reaches_model(results, reason):
+    sandbox = FakeSandbox(results)
+    agent, gateway = make_agent(responses=[], tools=['file_read'], sandbox=sandbox)
+
+    with pytest.raises(ValueError, match=reason):
+        agent.execute(make_contract(input_artifacts=['art_one']))
+
+    assert not gateway.calls
+    assert sandbox.calls == [('file_read', {'path': 'inputs/manifest.json'})]
+
+
+@pytest.mark.parametrize('source', [
+    read_result('Error: 文件不存在', success=False),
+    read_result('部分正文', truncated=True),
+    read_result('  '),
+])
+def test_incomplete_required_file_stops_before_chat(source):
+    manifest = read_result(json.dumps([input_row('art_one')]))
+    sandbox = FakeSandbox([manifest, source])
+    agent, gateway = make_agent(responses=[], tools=['file_read'], sandbox=sandbox)
+
+    with pytest.raises(ValueError, match='inputs/art_one.txt'):
+        agent.execute(make_contract(input_artifacts=['art_one']))
+
+    assert not gateway.calls
+
+
+@pytest.mark.parametrize('name', ['bad-name', 'class'])
+def test_invalid_python_module_name_is_not_suggested(name):
+    manifest = read_result(json.dumps([input_row(name, 'code')]))
+    agent, gateway = make_agent(
+        responses=[], sandbox=FakeSandbox([manifest]), tools=['file_read', 'code_run'],
+    )
+    with pytest.raises(ValueError, match='Python 模块'):
+        agent.execute(make_contract(input_artifacts=[name]))
+
+    assert not gateway.calls
+
+
+def test_tester_imports_input_in_real_task_sandbox():
+    with TemporaryDirectory() as workspace:
+        sandbox = ToolSandbox(workspace=workspace).for_task('task_1')
+        row = input_row('art_math', 'code')
+        for path, content in [
+            ('inputs/manifest.json', json.dumps([row])),
+            (row['path'], 'def upstream_value(x): return x * 7 + 3'),
+        ]:
+            assert sandbox.execute('file_write', {'path': path, 'content': content}).success
+
+        code = (
+            'from inputs.art_math import upstream_value\n'
+            'assert upstream_value(5) == 38\n'
+            'print("OK")'
+        )
+        call = make_call('run', 'code_run', {'language': 'python', 'code': code})
+        gateway = FakeGateway([make_response(tool_calls=[call]), make_response('完成')])
+        tester = BaseAgent(
+            'tester', 'Tester', ['test'], llm=gateway, sandbox=sandbox,
+            tools=['file_read', 'code_run'],
+        )
+        tester.execute(make_contract(task_type='test', input_artifacts=['art_math']))
+
+        prompt = gateway.calls[0][1]['content']
+        assert 'inputs.art_math' in prompt and 'def upstream_value' in prompt
+        result = gateway.calls[1][-1]
+        assert result['tool_call_id'] == 'run' and result['content'].strip() == 'OK'
+
+
+@pytest.mark.parametrize(
+    ('sandbox', 'tools', 'forbidden', 'reason'),
+    [
+        (None, ['file_read'], [], '沙箱'),
+        (FakeSandbox(), ['code_run'], [], 'file_read'),
+        (FakeSandbox(), ['file_read', 'code_run'], ['file_read'], 'file_read'),
+    ],
+)
+def test_required_inputs_without_read_access_fail_before_chat(sandbox, tools, forbidden, reason):
+    gateway = FakeGateway([])
+    agent = BaseAgent('coder', 'Coder', ['code'], llm=gateway, sandbox=sandbox, tools=tools)
+    constraints = ContractConstraints(forbidden_tools=forbidden)
+
+    with pytest.raises(ValueError, match=f'输入成果物.*{reason}'):
+        agent.execute(make_contract(input_artifacts=['art_one'], constraints=constraints))
+
+    assert gateway.calls == []
+
+
+def test_no_input_needs_no_sandbox_or_manifest():
+    gateway = FakeGateway([make_response('done')])
+    agent = BaseAgent('coder', 'Coder', ['code'], llm=gateway)
+
+    agent.execute(make_contract())
+
+    user = gateway.calls[0][1]['content']
+    assert '输入成果物' not in user and 'inputs/' not in user
+
+
+def test_offline_agent_keeps_placeholder_with_input_ids():
+    agent = BaseAgent('coder', 'Coder', ['code'])
+    contract = make_contract(input_artifacts=['art_one'])
+
+    artifact = agent.execute(contract)
+
+    assert contract.description in artifact.content
+    assert artifact.quality is None
 
 
 def test_execute_replays_two_tool_calls():
