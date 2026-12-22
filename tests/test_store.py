@@ -160,3 +160,26 @@ def test_orchestrator_writes_artifacts_into_store():
     assert {a.artifact_id for a in stored} == {
         a.artifact_id for a in result.artifacts
     }
+
+# ──────────────────────────────────────────────
+# W6 6.3：成果物退役与有效快照
+# ──────────────────────────────────────────────
+def test_retire_artifact_hides_from_effective_reads():
+    store = StateStore()
+    art = make_artifact(artifact_id='art_retire', task_id='task_1')
+    store.save_artifact(art)
+
+    assert store.retire_artifact('art_retire') is True
+    assert store.get_artifact('art_retire') is None
+    assert store.all_artifacts() == []
+    assert [a.artifact_id for a in store.retired_artifacts()] == ['art_retire']
+
+
+def test_retire_artifact_unknown_or_repeated_returns_false():
+    store = StateStore()
+    assert store.retire_artifact('art_missing') is False
+
+    store.save_artifact(make_artifact(artifact_id='art_once', task_id='task_1'))
+    assert store.retire_artifact('art_once') is True
+    assert store.retire_artifact('art_once') is False
+    assert store.all_artifacts() == []
