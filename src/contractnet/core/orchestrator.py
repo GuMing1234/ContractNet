@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
+from graphlib import TopologicalSorter
 
 from contractnet.core.auctioneer import RELAX_FACTOR
 from contractnet.core.types import (
@@ -33,6 +34,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_TASK_TIMEOUT_SECONDS = 180
 DEFAULT_TASK_STEPS = 15          # 与 Contract.deadline_steps 的默认值一致
+MAX_REPLAN_DEPTH = 3             # §5.1：达到该深度的任务不再拆分
+
+# worker 只提出替代方案，主循环回收时才修改拓扑，超时后的迟到结果不会改图。
+_TaskResult = Artifact | tuple[TaskDAG, list[str]] | None
 
 # 无人应标时的退避（§4.2）：本轮一个都没派发就睡一下。
 # 没有它，PENDING 任务会在下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
@@ -142,16 +147,14 @@ class Orchestrator:
                         with self._lock:
                             self._inflight.discard(task.task_id)
                         try:
-                            artifact = future.result()
+                            outcome = future.result()
                         except CancelledError:
                             continue
                         except Exception:              # noqa: BLE001 - 单任务异常不得拖垮整轮
                             logger.exception('任务 %s 的线程异常退出', task.task_id)
                             self._fail_quietly(dag, task.task_id)
                             continue
-                        if artifact is not None:
-                            self._archive(artifact)
-                            produced.append(artifact)
+                        self._collect_result(dag, task, outcome, produced)
                     self._sweep_timeouts(dag, pending, submitted_at)
 
                 with self._lock:
@@ -177,7 +180,7 @@ class Orchestrator:
                 with self._lock:
                     self._inflight.discard(task.task_id)
                 try:
-                    artifact = future.result(timeout=self._task_timeout)
+                    outcome = future.result(timeout=self._task_timeout)
                 except CancelledError:
                     continue
                 except TimeoutError:
@@ -190,13 +193,13 @@ class Orchestrator:
                     logger.exception('任务 %s 的线程异常退出', task.task_id)
                     self._fail_quietly(dag, task.task_id)
                     continue
-                if artifact is not None:
-                    self._archive(artifact)
-                    produced.append(artifact)
+                self._collect_result(dag, task, outcome, produced)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-        success = all(t.status is TaskStatus.DONE for t in dag.tasks.values())
+        success = not self._stalled and all(
+            t.status in (TaskStatus.DONE, TaskStatus.REPLANNED) for t in dag.tasks.values()
+        )
         return RunResult(
             goal=goal,
             success=success,
@@ -204,11 +207,97 @@ class Orchestrator:
             metrics={
                 'total_tasks': len(dag.tasks),
                 'done': sum(1 for t in dag.tasks.values() if t.status is TaskStatus.DONE),
+                'replanned': sum(t.status is TaskStatus.REPLANNED for t in dag.tasks.values()),
                 'failed': sum(1 for t in dag.tasks.values() if t.status is TaskStatus.FAILED),
                 'pending': sum(1 for t in dag.tasks.values() if t.status is TaskStatus.PENDING),
                 'stalled': self._stalled,
             },
         )
+
+    def _collect_result(
+        self, dag: TaskDAG, task: Task, outcome: _TaskResult, produced: list[Artifact],
+    ) -> None:
+        if outcome is None:
+            return
+        if isinstance(outcome, Artifact):
+            self._archive(outcome)
+            produced.append(outcome)
+            return
+
+        replacement, leaves = outcome
+        with self._lock:
+            if self._cancel_event.is_set() or self._stalled:
+                dag.update_status(task.task_id, TaskStatus.FAILED)
+                return
+            try:
+                self._apply_replan(dag, task, replacement, leaves)
+            except (ValueError, TypeError, AttributeError) as exc:
+                logger.error('任务 %s 的替代方案无效：%s', task.task_id, exc)
+                dag.update_status(task.task_id, TaskStatus.FAILED)
+
+    @staticmethod
+    def _apply_replan(
+        dag: TaskDAG, task: Task, replacement: TaskDAG, leaves: list[str],
+    ) -> None:
+        '''持锁校验候选图。全部检查通过后才提交，保留在途任务的对象引用。'''
+        if not isinstance(replacement, TaskDAG) or not replacement.tasks:
+            raise ValueError('替代图为空或类型错误')
+        nodes = replacement.model_copy(deep=True).tasks
+        if nodes.keys() & dag.tasks.keys():
+            raise ValueError('替代任务 ID 与原图重复')
+
+        expected_leaves = set(nodes)
+        roots = set()
+        for key, node in nodes.items():
+            if not key or key != node.task_id or node.status is not TaskStatus.PENDING:
+                raise ValueError(f'替代任务 ID 或状态无效：{key}')
+            if node.output_artifact_id is not None or node.retry_count:
+                raise ValueError(f'替代任务已有执行记录：{key}')
+            if any(dep not in nodes for dep in node.depends_on):
+                raise ValueError(f'替代图包含外部依赖：{key}')
+            expected_leaves.difference_update(node.depends_on)
+            if not node.depends_on:
+                roots.add(key)
+                node.depends_on = task.depends_on.copy()
+                inputs = task.input_artifacts + node.input_artifacts
+                node.input_artifacts = list(dict.fromkeys(inputs))
+        if not isinstance(leaves, list) or not leaves or set(leaves) != expected_leaves:
+            raise ValueError('叶子列表与替代图不一致')
+        if len(leaves) != len(expected_leaves):
+            raise ValueError('叶子 ID 重复')
+
+        # 将每个直接后继中的旧依赖原位展开为全部叶子，保留其他依赖的顺序。
+        tasks = dag.tasks | nodes
+        edges = {key: node.depends_on for key, node in tasks.items()}
+        rewired = {}
+        for key, child in dag.tasks.items():
+            if task.task_id not in child.depends_on:
+                continue
+            if child.status is not TaskStatus.PENDING:
+                raise ValueError(f'后继任务已开始：{key}')
+            deps = []
+            for dep in child.depends_on:
+                deps.extend(leaves if dep == task.task_id else [dep])
+            rewired[key] = list(dict.fromkeys(deps))
+        edges.update(rewired)
+
+        # 同时验证环与缺失依赖。只重算替代节点及其下游，保留此前拆分的深度偏移。
+        depths = {}
+        for key in TopologicalSorter(edges).static_order():
+            if key not in tasks:
+                raise ValueError(f'依赖不存在：{key}')
+            if key in roots:
+                depths[key] = task.depth + 1
+            elif any(dep in depths for dep in edges[key]):
+                depths[key] = 1 + max(depths.get(dep, tasks[dep].depth) for dep in edges[key])
+
+        dag.update_status(task.task_id, TaskStatus.REPLANNED)
+        dag.tasks.update(nodes)
+        for key, dependencies in rewired.items():
+            dag.tasks[key].depends_on = dependencies
+        for key, depth in depths.items():
+            dag.tasks[key].depth = depth
+        logger.info('任务 %s 已替换，叶子=%s，改接后继=%s', task.task_id, leaves, list(rewired))
 
     def _archive(self, artifact: Artifact) -> None:
         '''把成果物写入 StateStore（W5 §5.2）。
@@ -270,16 +359,12 @@ class Orchestrator:
                 self._timed_out.add(task.task_id)
 
     # ──────────────────────────────────────────
-    def _run_one(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
-        '''跑一个任务，外面套一层 `task.run` span（W3 的接线示例，§5.10）。
-
-        只是把原来的函数体包起来，行为与 `_run_one_body` 完全一致。
-        拆成两个方法是为了让 diff 只有几行 —— 直接缩进 40 行既难看又容易缩错。
-        '''
+    def _run_one(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> _TaskResult:
+        '''记录一次任务尝试，返回待归档的产物或待校验的替代方案。'''
         with get_tracer().span('task.run', task_id=task.task_id):
             return self._run_one_body(task, dag, relaxed)
 
-    def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> Artifact | None:
+    def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> _TaskResult:
         '''跑一个任务：造契约 → 竞标 → 执行 → 门控 → 归档/重试。'''
         if self._cancel_event.is_set():
             return None
@@ -340,15 +425,28 @@ class Orchestrator:
             return artifact
 
         # 不通过 → 重试，额度耗尽则重规划
-        task.retry_count += 1
-        if task.retry_count < task.max_retries:
-            self._set_status(dag, task.task_id, TaskStatus.PENDING)
-            logger.info('任务 %s 重试 %d/%d', task.task_id, task.retry_count, task.max_retries)
-        else:
-            # TODO(W5): 重规划 + 把下游任务的 depends_on 改接到新子任务
+        with self._lock:
+            if task.status is not TaskStatus.REVIEWING:
+                return None
+            task.retry_count += 1
+            if task.retry_count < task.max_retries:
+                dag.update_status(task.task_id, TaskStatus.PENDING)
+                logger.info('任务 %s 重试 %d/%d', task.task_id, task.retry_count, task.max_retries)
+                return None
+            if task.depth >= MAX_REPLAN_DEPTH or self._cancel_event.is_set():
+                dag.update_status(task.task_id, TaskStatus.FAILED)
+                logger.warning('任务 %s 重试耗尽，深度达上限或已取消', task.task_id)
+                return None
+            failed = task.model_copy(deep=True)
+
+        # Planner 可能调用模型，在 worker 中锁外运行。原任务保持 REVIEWING 等待提交。
+        try:
+            replacement, leaves = self.planner.replan(failed, f'{result.layer}: {result.feedback}')
+        except Exception:  # noqa: BLE001 - 规划失败仅终止本任务
+            logger.exception('任务 %s 重规划失败', task.task_id)
             self._set_status(dag, task.task_id, TaskStatus.FAILED)
-            logger.warning('任务 %s 重试耗尽', task.task_id)
-        return None
+            return None
+        return replacement, leaves
 
     # ──────────────────────────────────────────
     @staticmethod
