@@ -992,7 +992,7 @@ class Auctioneer:
     a. task_type 是否在 agent.task_types（或 '*'）
     b. required_tools 是否被 agent.tools 覆盖
     c. agent 是否 busy
-    → 不通过直接返回 None，**不调 LLM**
+    → 不通过则该 Agent 不参与竞标（记入 `BidRejection`），**不调 LLM**
 阶段 2（仅对通过者）：
     capability = 0.6 × 类型匹配 + 0.4 × 工具覆盖
     confidence = 0.4 × 静态匹配 + 0.6 × 历史成功率（无历史用 0.5 先验）
@@ -1020,7 +1020,7 @@ class Auctioneer:
 ### 测试点
 
 - [ ] `task_type='code'` 的任务派给 Coder，不是 General
-- [ ] 全部 Agent 不匹配 → 返回 None
+- [ ] 全部 Agent 不匹配 → `winner=None`，`reason=NO_MATCH`（返回 `AuctionResult`）
 - [ ] 忙碌 Agent 不参与竞标
 - [ ] 无历史时 confidence 不为 0
 
