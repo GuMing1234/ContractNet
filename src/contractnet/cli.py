@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
+from contractnet.core.artifact_files import ARTIFACT_EXTENSIONS
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.planner import Planner
@@ -33,8 +34,6 @@ from contractnet.observability import get_tracer, reset_tracer
 from contractnet.tools.sandbox import ToolSandbox
 
 logger = logging.getLogger(__name__)
-
-_ARTIFACT_EXTENSIONS = {'code': '.py', 'data': '.json', 'report': '.md', 'text': '.txt'}
 
 _AGENT_SPECS = [
     (
@@ -142,7 +141,7 @@ def _export_artifacts(out: Path, trace_id: str, result: RunResult) -> Path:
                 # task_id 只能是文件名的一部分，绝不按模型返回的 file_path 写入。
                 if not re.fullmatch(r'[\w-]+', art.task_id):
                     raise click.ClickException(f'无法用该 task_id 命名文件：{art.task_id!r}')
-                filename = art.task_id + _ARTIFACT_EXTENSIONS.get(art.artifact_type, '.txt')
+                filename = art.task_id + ARTIFACT_EXTENSIONS.get(art.artifact_type, '.txt')
                 with (stage / filename).open('x', encoding='utf-8', newline='') as stream:
                     stream.write(art.content)
                 entries.append({

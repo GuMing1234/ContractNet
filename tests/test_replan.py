@@ -9,7 +9,7 @@ from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
-from contractnet.core.types import QualityResult, Task, TaskDAG, TaskStatus
+from contractnet.core.types import Artifact, QualityResult, Task, TaskDAG, TaskStatus
 from contractnet.memory.store import StateStore
 
 
@@ -41,6 +41,8 @@ def test_retry_then_replace_and_run_downstream():
     replacement = graph(B1=[], B2=['B1'])
     replacement.tasks['B1'].input_artifacts = ['source', 'extra']
     orch = scheduler(dag)
+    for key in ('source', 'extra'):
+        orch.store.save_artifact(Artifact(artifact_id=key, task_id='external', content=key))
     orch.planner.replan.return_value = replacement, ['B2']
 
     result = orch.run(dag.goal)
@@ -55,12 +57,16 @@ def test_retry_then_replace_and_run_downstream():
     assert 'semantic' in reason and '缺少校验' in reason
     contracts = [call.args[1] for call in orch.quality_gate.review.call_args_list]
     assert [c.task_id for c in contracts] == ['P', 'A', 'A', 'B1', 'B2', 'C', 'D']
-    assert contracts[3].input_artifacts == ['source', 'extra']
+    upstream_id = dag.tasks['P'].output_artifact_id
+    assert failed.input_artifacts == ['source', upstream_id]
+    assert contracts[3].input_artifacts == ['source', upstream_id, 'extra']
+    assert contracts[5].input_artifacts == [dag.tasks['B2'].output_artifact_id]
+    assert result.artifacts[0].provenance.consumed_by == [contracts[3].contract_id]
     assert dag.tasks['B1'].depends_on == ['P']
     assert dag.tasks['C'].depends_on == ['B2']
     assert [dag.tasks[k].depth for k in ('B1', 'B2', 'C', 'D')] == [2, 3, 4, 5]
     assert [a.task_id for a in result.artifacts] == ['P', 'B1', 'B2', 'C', 'D']
-    assert orch.store.all_artifacts() == result.artifacts
+    assert [a for a in orch.store.all_artifacts() if a.task_id != 'external'] == result.artifacts
 
 
 def test_all_leaves_replace_each_old_dependency_without_losing_other_parents():
