@@ -135,8 +135,12 @@ def test_shell_env_prepends_current_python():
 
 
 def test_shell_code_run_uses_current_python():
-    if shutil.which("bash") is None:
+    if os.name != "nt" and shutil.which("bash") is None:
         pytest.skip("bash 不可用")
-    result = code_run("python --version", language="bash")
-    assert result.exit_code == 0
-    assert "Python" in result.content
+    result = code_run(
+        'python -c "import sys; print(sys.executable)"',
+        language="bash",
+    )
+    assert result.exit_code == 0, result.content
+    output = result.content.strip().splitlines()[-1].strip()
+    assert Path(output).resolve() == Path(sys.executable).resolve()
