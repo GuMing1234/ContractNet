@@ -9,6 +9,7 @@ from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
+from contractnet.core.planner import Planner
 from contractnet.core.types import Artifact, QualityResult, Task, TaskDAG, TaskStatus
 from contractnet.memory.store import StateStore
 
@@ -81,6 +82,37 @@ def test_all_leaves_replace_each_old_dependency_without_losing_other_parents():
     assert dag.tasks['C'].depends_on == ['P', 'Y', 'X']
     assert dag.tasks['D'].depends_on == ['Y', 'X']
     assert dag.tasks['B'].depends_on == dag.tasks['Y'].depends_on == ['P']
+
+
+def test_planner_replan_runs_replacement_and_rewires_downstream():
+    llm = Mock()
+    llm.complete.side_effect = [
+        '''[{"description":"P","task_type":"code","dependencies":[]},
+            {"description":"A","task_type":"code","dependencies":[0]},
+            {"description":"C","task_type":"code","dependencies":[1]}]''',
+        '''{"tasks":[{"description":"B1","task_type":"code","dependencies":[]},
+                      {"description":"B2","task_type":"code","dependencies":[0]}]}''',
+    ]
+    planner = Planner(llm=llm)
+    dag = planner.plan('重规划集成')
+    upstream, original, downstream = dag.tasks.values()
+    original.max_retries = 1
+    planner.plan = Mock(return_value=dag)
+    orch = scheduler(dag, reject=(original.task_id,))
+    orch.planner = planner
+
+    result = orch.run(dag.goal)
+
+    assert result.success and result.metrics['replanned'] == 1
+    assert planner.last_replan_strategy == 'split' and llm.complete.call_count == 2
+    assert original.status is TaskStatus.REPLANNED and original.output_artifact_id is None
+    root, leaf = [task for task in dag.tasks.values() if task.description in ('B1', 'B2')]
+    assert root.depends_on == [upstream.task_id] and leaf.depends_on == [root.task_id]
+    assert downstream.depends_on == [leaf.task_id]
+    assert [root.depth, leaf.depth, downstream.depth] == [2, 3, 4]
+    assert downstream.input_artifacts == [leaf.output_artifact_id]
+    assert [a.task_id for a in result.artifacts] == [upstream.task_id, root.task_id, leaf.task_id, downstream.task_id]
+    assert orch.store.all_artifacts() == result.artifacts
 
 
 @pytest.mark.parametrize(('replacement', 'leaves'), [
