@@ -42,6 +42,8 @@ MODELS: dict[str, type] = {
     'Conflict': T.Conflict,
     'Event': T.Event,
     'CapabilityProfile': T.CapabilityProfile,
+    'DependencyEdge': T.DependencyEdge,
+    'Resolution': T.Resolution,
 }
 
 # §3 只承诺「存在」、不展开字段的
@@ -151,3 +153,25 @@ def test_terminal_statuses_matches_doc():
         T.TaskStatus.REPLANNED,
         T.TaskStatus.IMPOSSIBLE,
     })
+
+
+def test_w6_conflict_types_defaults_and_compatibility():
+    '''W6 新增/扩展冲突类型：字符串枚举兼容、旧构造可用、列表字段默认空。'''
+    conflict = T.Conflict(conflict_type='file_write', description='旧写法')
+    assert conflict.conflict_type == T.ConflictType.FILE_WRITE
+    assert conflict.task_ids == []
+    assert conflict.artifact_ids == []
+    assert conflict.file_path is None
+
+    edge = T.DependencyEdge(task_id='task_b', depends_on='task_a')
+    assert (edge.task_id, edge.depends_on) == ('task_b', 'task_a')
+
+    resolution = T.Resolution(conflict_id='conf_1', strategy='serialize')
+    assert resolution.dependency_edges == []
+    assert resolution.retry_task_ids == []
+    assert resolution.terminate_task_ids == []
+    assert resolution.discard_artifact_ids == []
+    assert resolution.preferred_artifact_id is None
+
+    quality = T.QualityResult(passed=True)
+    assert quality.conflicts == []

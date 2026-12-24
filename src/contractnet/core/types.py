@@ -311,19 +311,8 @@ class LayerResult(BaseModel):
     score: float | None = None       # ⚠️ 未实际评分时必须是 None（ADR-04）
     message: str = ''                # 失败原因 / 短路说明
 
-
-class QualityResult(BaseModel):
-    '''质量门控结果。'''
-
-    passed: bool
-    score: float | None = None       # ⚠️ 同上：没评分就是 None
-    feedback: str = ''
-    layer: str = ''                  # schema|semantic|impact
-    details: list[LayerResult] = Field(default_factory=list)   # 每层结果（含短路信息）
-
-
 # ──────────────────────────────────────────────
-# 冲突
+# 冲突 / 消解（W6 RFC #95 §5）
 # ──────────────────────────────────────────────
 class ConflictType(str, Enum):
     '''五类冲突（设计文档 §3.10）。W6 起逐类实现检测。'''
@@ -340,13 +329,53 @@ class Conflict(BaseModel):
 
     ⚠️ Pydantic 模型不接受位置参数，只能用关键字构造：
        Conflict(conflict_type=ConflictType.FILE_WRITE, description='...')
-
-    TODO(W6): conflict_type 收窄为 ConflictType。
     '''
 
     conflict_id: str = Field(default_factory=lambda: new_id('conf'))
-    conflict_type: str
+    conflict_type: ConflictType
     description: str = ''
+    task_ids: list[str] = Field(default_factory=list)
+    artifact_ids: list[str] = Field(default_factory=list)
+    file_path: str | None = None
+
+
+class DependencyEdge(BaseModel):
+    '''消解动作里的依赖边：task_id 等待 depends_on。'''
+
+    task_id: str
+    depends_on: str
+
+
+class Resolution(BaseModel):
+    '''ConflictResolver.resolve() 返回的消解方案。
+
+    只描述策略与动作；实际修改 DAG / 状态由 Orchestrator 负责。
+    '''
+
+    conflict_id: str
+    strategy: Literal[
+        'serialize',
+        'define_first',
+        'compare',
+        'rollback_wait',
+        'terminate',
+    ]
+    dependency_edges: list[DependencyEdge] = Field(default_factory=list)
+    retry_task_ids: list[str] = Field(default_factory=list)
+    terminate_task_ids: list[str] = Field(default_factory=list)
+    discard_artifact_ids: list[str] = Field(default_factory=list)
+    preferred_artifact_id: str | None = None
+
+class QualityResult(BaseModel):
+    '''质量门控结果。'''
+
+    passed: bool
+    score: float | None = None       # ⚠️ 同上：没评分就是 None
+    feedback: str = ''
+    layer: str = ''                  # schema|semantic|impact
+    details: list[LayerResult] = Field(default_factory=list)   # 每层结果（含短路信息）
+    conflicts: list[Conflict] = Field(default_factory=list)    # W6：L3/冲突证据
+
 
 
 # ──────────────────────────────────────────────
