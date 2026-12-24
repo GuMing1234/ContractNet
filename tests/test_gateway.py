@@ -425,3 +425,72 @@ def test_client_disables_sdk_retries(monkeypatch):
 
     assert captured['max_retries'] == 0, 'SDK 自带重试必须关闭，否则与网关重试叠加'
     assert captured['timeout'] == 120
+
+
+# ──────────────────────────────────────────────
+# W6 6.4：失败反馈进入 messages 后，每次尝试形成新缓存键
+# ──────────────────────────────────────────────
+def test_chat_different_feedback_gets_new_response():
+    client = FakeClient([_Response("attempt-1"), _Response("attempt-2")])
+    gw = make_gateway(client)
+    first_messages = [
+        {"role": "user", "content": "task task_1 attempt=1 feedback=none"},
+    ]
+    second_messages = [
+        {"role": "user", "content": "task task_1 attempt=2 feedback=too long"},
+    ]
+
+    first = gw.chat(first_messages)
+    second = gw.chat(second_messages)
+
+    assert first.content == "attempt-1"
+    assert second.content == "attempt-2"
+    assert first.cached is False
+    assert second.cached is False
+    assert len(client.completions.calls) == 2
+    assert gw.usage_by_module["default"]["calls"] == 2
+
+
+def test_chat_same_retry_message_still_hits_cache():
+    client = FakeClient([_Response("first")])
+    gw = make_gateway(client)
+    messages = [{"role": "user", "content": "attempt=2 feedback=bad"}]
+
+    first = gw.chat(messages)
+    second = gw.chat(messages)
+
+    assert first.cached is False
+    assert second.cached is True
+    assert len(client.completions.calls) == 1
+
+
+def test_chat_retry_sequence_record_and_replay(tmp_path):
+    record = tmp_path / "retry.jsonl"
+    messages_first = [{"role": "user", "content": "attempt=1"}]
+    messages_retry = [{"role": "user", "content": "attempt=2 feedback=bad"}]
+    client = FakeClient([_Response("first"), _Response("second")])
+    gw1 = make_gateway(client, record_path=record)
+
+    assert gw1.chat(messages_first).content == "first"
+    assert gw1.chat(messages_retry).content == "second"
+    assert len(client.completions.calls) == 2
+
+    client2 = FakeClient([])
+    gw2 = make_gateway(client2, replay_path=record)
+    replay_first = gw2.chat(messages_first)
+    replay_retry = gw2.chat(messages_retry)
+
+    assert replay_first.content == "first"
+    assert replay_retry.content == "second"
+    assert replay_first.cached is True
+    assert replay_retry.cached is True
+    assert client2.completions.calls == []
+
+
+def test_complete_different_feedback_gets_new_response():
+    client = FakeClient([_Response("first"), _Response("second")])
+    gw = make_gateway(client)
+
+    assert gw.complete("attempt 1") == "first"
+    assert gw.complete("attempt 2 feedback=bad") == "second"
+    assert len(client.completions.calls) == 2
