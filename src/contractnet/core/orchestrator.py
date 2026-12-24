@@ -14,18 +14,21 @@ import time
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from graphlib import TopologicalSorter
 
+from contractnet.core.artifact_files import materialize_inputs
 from contractnet.core.auctioneer import RELAX_FACTOR
 from contractnet.core.types import (
     Artifact,
     Contract,
     ContractConstraints,
     NoBidReason,
+    Provenance,
     RunResult,
     SystemStatus,
     Task,
     TaskDAG,
     TaskStatus,
 )
+from contractnet.memory.store import StateStore
 from contractnet.observability import get_tracer
 
 logger = logging.getLogger(__name__)
@@ -61,7 +64,7 @@ class Orchestrator:
         self.auctioneer = auctioneer
         self.quality_gate = quality_gate
         self.conflict_resolver = conflict_resolver
-        self.store = store
+        self.store = store if store is not None else StateStore()
         self.max_concurrent = max_concurrent
         self._agents: list = []
         self._dispatched = False          # 本轮是否真的派发过任务（决定要不要退避）
@@ -172,8 +175,7 @@ class Orchestrator:
                     # 下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
                     time.sleep(RETRY_BACKOFF_SECONDS)
 
-            # 退出前把还在跑的任务收完：worker 是「先置 DONE 再返回成果物」，
-            # 主循环靠 all_terminal 判断退出，不收就会把已经完成的成果物丢掉。
+            # 取消或停滞退出时回收在途任务，按正常路径检查结果是否仍可提交。
             for future in list(pending):
                 task = pending.pop(future)
                 submitted_at.pop(future, None)
@@ -219,14 +221,27 @@ class Orchestrator:
     ) -> None:
         if outcome is None:
             return
-        if isinstance(outcome, Artifact):
-            self._archive(outcome)
-            produced.append(outcome)
-            return
-
-        replacement, leaves = outcome
         with self._lock:
-            if self._cancel_event.is_set() or self._stalled:
+            if task.status is not TaskStatus.REVIEWING:
+                return
+            if self._cancel_event.is_set() or task.task_id in self._timed_out:
+                dag.update_status(task.task_id, TaskStatus.FAILED)
+                return
+            if isinstance(outcome, Artifact):
+                try:
+                    self._archive(dag, task, outcome)
+                except Exception:  # noqa: BLE001 - 归档失败只阻断本任务及其下游
+                    logger.exception('任务 %s 的成果物归档失败', task.task_id)
+                    dag.update_status(task.task_id, TaskStatus.FAILED)
+                    return
+                task.output_artifact_id = outcome.artifact_id
+                dag.update_status(task.task_id, TaskStatus.DONE)
+                produced.append(outcome)
+                logger.info('任务 %s 完成，已归档 %s', task.task_id, outcome.artifact_id)
+                return
+
+            replacement, leaves = outcome
+            if self._stalled:
                 dag.update_status(task.task_id, TaskStatus.FAILED)
                 return
             try:
@@ -299,17 +314,52 @@ class Orchestrator:
             dag.tasks[key].depth = depth
         logger.info('任务 %s 已替换，叶子=%s，改接后继=%s', task.task_id, leaves, list(rewired))
 
-    def _archive(self, artifact: Artifact) -> None:
-        '''把成果物写入 StateStore（W5 §5.2）。
+    def _read_inputs(self, dag: TaskDAG, task: Task) -> list[Artifact]:
+        '''保留显式输入顺序，再按前置任务顺序追加。调用方持有调度锁。'''
+        sources: dict[str, str | None] = dict.fromkeys(task.input_artifacts)
+        for dep in task.depends_on:
+            parent = dag.tasks[dep]
+            if parent.status is not TaskStatus.DONE or not parent.output_artifact_id:
+                raise ValueError(f'前置任务 {dep} 尚无已验收产物')
+            if sources.get(parent.output_artifact_id) not in (None, dep):
+                raise ValueError(f'不同前置任务共用了成果物 {parent.output_artifact_id}')
+            sources[parent.output_artifact_id] = dep
 
-           只在主循环的收集点调用，不要放进 `_run_one_body`：
-           超时任务的线程可能在本轮 run 结束之后才返回，
-           那时再写 store 会出现「store 里有、RunResult 里没有」的成果物。
-        '''
-        if self.store is None:
-            return
-        artifact_id = self.store.save_artifact(artifact)
-        logger.debug('成果物 %s 已写入 store', artifact_id)
+        inputs = []
+        for artifact_id, producer in sources.items():
+            artifact = self.store.get_artifact(artifact_id)
+            if artifact is None or artifact.artifact_id != artifact_id:
+                raise ValueError(f'输入成果物 {artifact_id} 缺失或已退役')
+            if producer is not None and artifact.task_id != producer:
+                raise ValueError(f'输入成果物 {artifact_id} 不属于任务 {producer}')
+            source = dag.tasks.get(artifact.task_id)
+            if source is not None and (
+                source.status is not TaskStatus.DONE or source.output_artifact_id != artifact_id
+            ):
+                raise ValueError(f'输入成果物 {artifact_id} 的来源任务未通过验收')
+            inputs.append(artifact)
+        return inputs
+
+    def _archive(self, dag: TaskDAG, task: Task, artifact: Artifact) -> None:
+        '''在主循环放行下游前复核来源，写入有效产物，补全反向消费记录。'''
+        if not artifact.provenance or artifact.task_id != task.task_id or not artifact.artifact_id:
+            raise ValueError('成果物缺少 ID 或来源信息不匹配')
+        if self.store.get_artifact(artifact.artifact_id) is not None:
+            raise ValueError(f'成果物 ID 已存在：{artifact.artifact_id}')
+        parents = self._read_inputs(dag, task)
+        try:
+            saved_id = self.store.save_artifact(artifact)
+            if saved_id != artifact.artifact_id or self.store.get_artifact(saved_id) is None:
+                raise ValueError(f'成果物 {artifact.artifact_id} 写入后不可用')
+            if self._cancel_event.is_set():
+                raise CancelledError('归档期间任务被取消')
+        except Exception:
+            # 存储端可能已经写入后才报告失败，撤销本次写入的可见性。
+            self.store.retire_artifact(artifact.artifact_id)
+            raise
+        for parent in parents:
+            if parent.provenance is not None:
+                parent.provenance.consumed_by.append(artifact.provenance.produced_by)
 
     # ──────────────────────────────────────────
     def _all_terminal(self, dag: TaskDAG) -> bool:
@@ -366,14 +416,20 @@ class Orchestrator:
 
     def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> _TaskResult:
         '''跑一个任务：造契约 → 竞标 → 执行 → 门控 → 归档/重试。'''
-        if self._cancel_event.is_set():
-            return None
-
         with self._lock:
+            if self._cancel_event.is_set() or task.task_id in self._timed_out:
+                return None
             relax = task.task_id in relaxed
+            dag.update_status(task.task_id, TaskStatus.BIDDING)
+            try:
+                inputs = self._read_inputs(dag, task)
+            except Exception as exc:  # noqa: BLE001 - Store 读取异常也不能派发残缺的契约
+                logger.error('任务 %s 无法准备输入：%s', task.task_id, exc)
+                dag.update_status(task.task_id, TaskStatus.IMPOSSIBLE)
+                return None
+            task.input_artifacts = [art.artifact_id for art in inputs]
         contract = self._make_contract(task, relax=relax)
 
-        self._set_status(dag, task.task_id, TaskStatus.BIDDING)
         # 竞标与置 busy 必须是一个临界区：ADR-10 要求 busy 的 Agent 在竞标阶段就被过滤掉，
         # 不加锁的话两个线程会同时把同一个 Agent 授标（TOCTOU）。
         with self._award_lock:
@@ -395,8 +451,17 @@ class Orchestrator:
         # CLI 注入的根沙箱由多个 Agent 共享。只替换本次中标者的引用。
         root_sandbox = getattr(agent, 'sandbox', None)
         try:
+            # 等待授标时输入可能被退役，执行前按当前快照重新读取。
+            if inputs:
+                with self._lock:
+                    inputs = self._read_inputs(dag, task)
             if root_sandbox is not None:
                 agent.sandbox = root_sandbox.for_task(contract.task_id)
+                if inputs:
+                    materialize_inputs(agent.sandbox, inputs)
+            if self._cancel_event.is_set() or task.status is not TaskStatus.RUNNING:
+                self._fail_quietly(dag, task.task_id)
+                return None
             artifact = agent.execute(contract)
         except Exception:                  # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
             logger.exception('任务 %s 执行异常，置 FAILED', task.task_id)
@@ -418,11 +483,12 @@ class Orchestrator:
             return None
 
         if result.passed:
-            artifact.quality = result.score
-            task.output_artifact_id = artifact.artifact_id
-            self._set_status(dag, task.task_id, TaskStatus.DONE)
-            logger.info('任务 %s 完成（%s）', task.task_id, agent.name)
-            return artifact
+            provenance = Provenance(
+                produced_by=contract.contract_id,
+                agent_id=agent.agent_id,
+                parent_artifact_ids=task.input_artifacts,
+            )
+            return artifact.model_copy(update={'quality': result.score, 'provenance': provenance})
 
         # 不通过 → 重试，额度耗尽则重规划
         with self._lock:
