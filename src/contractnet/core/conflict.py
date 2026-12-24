@@ -70,6 +70,14 @@ def _cycles(graph: dict[str, list[str]]) -> list[list[str]]:
             dfs(node)
     return [list(c) for c in sorted(found)]
 
+def _consumed(producer: Artifact, consumer: Artifact) -> bool:
+    '''consumer 的来源记录是否明确消费了 producer 的成果物。'''
+    pp, cp = producer.provenance, consumer.provenance
+    if cp is not None and producer.artifact_id in cp.parent_artifact_ids:
+        return True
+    return bool(
+        pp is not None and cp is not None and cp.produced_by in pp.consumed_by
+    )
 
 class ConflictResolver:
     def detect(self, dag: TaskDAG, store=None) -> list[Conflict]:
@@ -92,11 +100,17 @@ class ConflictResolver:
         if ctype is ConflictType.FILE_WRITE:
             return self._resolve_file_write(conflict, dag)
         if ctype is ConflictType.DEPENDENCY_VIOLATION:
+            task = dag.tasks.get(conflict.task_ids[0]) if conflict.task_ids else None
+            own_output = (
+                [task.output_artifact_id]
+                if task is not None and task.output_artifact_id
+                else []
+            )
             return Resolution(
                 conflict_id=conflict.conflict_id,
                 strategy='rollback_wait',
                 retry_task_ids=conflict.task_ids[:1],
-                discard_artifact_ids=list(conflict.artifact_ids),
+                discard_artifact_ids=own_output,
             )
         if ctype is ConflictType.DEADLOCK:
             victim = ''
@@ -112,6 +126,12 @@ class ConflictResolver:
             )
         raise NotImplementedError(f'冲突类型的消解待补：{ctype.value}')
 
+    @staticmethod
+    def _serialized(dag: TaskDAG, producer: Artifact, consumer: Artifact) -> bool:
+        return _depends_on(dag, consumer.task_id, producer.task_id) and _consumed(
+            producer, consumer
+        )
+
     def _file_write(self, dag: TaskDAG, arts: list[Artifact]) -> list[Conflict]:
         by_path: dict[str, list[Artifact]] = {}
         for a in arts:
@@ -126,6 +146,8 @@ class ConflictResolver:
                 for y in items[i + 1:]:
                     key = (x.task_id, y.task_id, p)
                     if x.task_id == y.task_id or key in seen:
+                        continue
+                    if self._serialized(dag, x, y) or self._serialized(dag, y, x):
                         continue
                     seen.add(key)
                     out.append(Conflict(
@@ -155,7 +177,15 @@ class ConflictResolver:
                 ))
             if store is not None:
                 for aid in sorted(set(task.input_artifacts)):
-                    if store.get_artifact(aid) is None:
+                    art = store.get_artifact(aid)
+                    source = dag.tasks.get(art.task_id) if art is not None else None
+                    valid = (
+                        art is not None
+                        and source is not None
+                        and source.status is TaskStatus.DONE
+                        and source.output_artifact_id == aid
+                    )
+                    if not valid:
                         out.append(Conflict(
                             conflict_type=ConflictType.DEPENDENCY_VIOLATION,
                             task_ids=[task.task_id],
@@ -201,7 +231,7 @@ class ConflictResolver:
                 edges.append(DependencyEdge(task_id=later, depends_on=earlier))
             retry.append(later)
         elif not _depends_on(dag, later, earlier):
-            edges.append(DependencyEdge(task_id=earlier, depends_on=later))
+            # 已有 earlier 依赖 later 的边，不重复返回
             retry.append(earlier)
         return Resolution(
             conflict_id=conflict.conflict_id,
