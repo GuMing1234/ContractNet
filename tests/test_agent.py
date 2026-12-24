@@ -15,7 +15,9 @@ from contractnet.core.types import (
     Bid,
     Contract,
     ContractConstraints,
+    LayerResult,
     LLMResponse,
+    QualityResult,
     ToolCall,
     ToolResult,
 )
@@ -149,6 +151,124 @@ def test_execute_without_tools_returns_artifact():
     assert contract.description in gateway.calls[0][1]['content']
 
 
+def test_retry_prompt_contains_only_rejected_details_and_keeps_contract_unchanged():
+    reason = '缺少边界测试\n请覆盖 "空列表"'
+    feedback = QualityResult(
+        passed=False, layer='semantic', feedback=reason,
+        details=[
+            LayerResult(layer='schema', passed=True, message='格式已通过'),
+            LayerResult(layer='semantic', passed=False, message='缺少断言', score=0.0),
+        ],
+    )
+    contract = make_contract(task_id='job_A', retry_attempt=2, retry_feedback=feedback)
+    before = contract.model_dump()
+    agent, gateway = make_agent(responses=[make_response('修正结果')])
+
+    agent.execute(contract)
+
+    system, user = gateway.calls[0]
+    assert '缺少边界测试' not in system['content']
+    prompt = user['content']
+    assert 'task_id=job_A' in prompt and 'retry_attempt=2' in prompt
+    assert '格式已通过' not in prompt
+    payload = json.loads(prompt.split('retry_feedback=', 1)[1].splitlines()[0])
+    assert payload['layer'] == 'semantic' and payload['feedback'] == reason
+    assert payload['details'] == [feedback.details[1].model_dump()]
+    assert contract.model_dump() == before
+
+
+def test_retry_deduplicates_reasons_but_keeps_layer_scores_and_unique_details():
+    feedback = QualityResult(
+        passed=False, layer='semantic', feedback='缺少测试',
+        details=[
+            LayerResult(layer='semantic', passed=False, message=' 缺少测试\n', score=0.0),
+            LayerResult(layer='schema', passed=False, message='缺少断言'),
+            LayerResult(layer='schema', passed=False, message='缺少断言'),
+            LayerResult(layer='impact', passed=False, message='缺少断言', score=0.3),
+        ],
+    )
+    agent, gateway = make_agent(responses=[make_response('done')])
+    agent.execute(make_contract(retry_attempt=2, retry_feedback=feedback))
+    prompt = gateway.calls[0][1]['content']
+    assert prompt.count('缺少测试') == prompt.count('缺少断言') == 1
+    payload = json.loads(prompt.split('retry_feedback=', 1)[1].splitlines()[0])
+    assert payload['feedback'] == '缺少测试'
+    assert payload['details'] == [
+        {'layer': 'semantic', 'passed': False, 'score': 0.0},
+        {'layer': 'schema', 'passed': False, 'message': '缺少断言'},
+        {'layer': 'impact', 'passed': False, 'score': 0.3},
+    ]
+
+
+def test_long_rejection_is_clipped_before_json_encoding_without_losing_other_details():
+    reason = '缺少 "边界" 用例\n' + '甲' * 10000
+    feedback = QualityResult(
+        passed=False, layer='semantic', feedback=reason,
+        details=[
+            LayerResult(layer='semantic', passed=False, message=reason),
+            LayerResult(layer='impact', passed=False, message='乙' * 10000),
+            LayerResult(layer='schema', passed=False, message='检查返回值'),
+        ],
+    )
+    agent, gateway = make_agent(responses=[make_response('done')])
+    contract = make_contract(retry_attempt=2, retry_feedback=feedback)
+    agent.execute(contract)
+    prompt = gateway.calls[0][1]['content']
+    payload = json.loads(prompt.split('retry_feedback=', 1)[1].splitlines()[0])
+    assert payload['feedback'] == reason[:1000] + '…[已截断]'
+    assert 'message' not in payload['details'][0]
+    assert payload['details'][1]['message'] == '乙' * 1000 + '…[已截断]'
+    assert payload['details'][2]['message'] == '检查返回值'
+    assert contract.retry_feedback.feedback == reason
+
+
+@pytest.mark.parametrize('attempt, feedback', [
+    (1, None),
+    (1, QualityResult(passed=False, feedback='残留反馈')),
+    (2, None),
+    (2, QualityResult(passed=True, feedback='验收通过')),
+])
+def test_no_spurious_rejection_in_prompt(attempt, feedback):
+    agent, gateway = make_agent(responses=[make_response('done')])
+    agent.execute(make_contract(retry_attempt=attempt, retry_feedback=feedback))
+    user = gateway.calls[0][1]['content']
+    if attempt == 1:
+        assert 'task_id=' not in user and 'retry_attempt=' not in user
+    else:
+        assert 'task_id=task_1' in user and f'retry_attempt={attempt}' in user
+    assert 'retry_feedback=' not in user
+    assert '残留反馈' not in user and '验收通过' not in user
+
+
+def test_retry_context_is_local_to_one_execution_and_survives_tool_rounds():
+    feedback = QualityResult(passed=False, layer='schema', feedback='修正函数签名')
+    agent, gateway = make_agent(
+        tools=['list_dir'],
+        responses=[
+            make_response(tool_calls=[make_call('ls', 'list_dir', {'path': '.'})]),
+            make_response('已修正'), make_response('新任务'),
+        ],
+    )
+    agent.execute(make_contract(retry_attempt=2, retry_feedback=feedback))
+    agent.execute(make_contract(task_id='task_2'))
+
+    initial, next_round, fresh = gateway.calls
+    assert next_round[:2] == initial
+    assert next_round[-1]['tool_call_id'] == 'ls'
+    assert initial[1]['content'].count('修正函数签名') == 1
+    assert 'task_id=' not in fresh[1]['content'] and 'retry_attempt=' not in fresh[1]['content']
+    assert '修正函数签名' not in fresh[1]['content']
+
+
+def test_offline_retry_keeps_placeholder_without_echoing_feedback():
+    agent = BaseAgent('coder', 'Coder', ['code'])
+    feedback = QualityResult(passed=False, layer='semantic', feedback='上一次拒绝原因')
+    contract = make_contract(retry_attempt=2, retry_feedback=feedback)
+    result = agent.execute(contract)
+    assert contract.description in result.content
+    assert feedback.feedback not in result.content and result.quality is None
+
+
 def input_row(artifact_id, kind='text'):
     suffix = 'py' if kind == 'code' else 'txt'
     return {
@@ -161,6 +281,25 @@ def input_row(artifact_id, kind='text'):
 
 def read_result(content, *, success=True, truncated=False):
     return ToolResult(tool_name='file_read', success=success, content=content, truncated=truncated)
+
+
+def test_retry_preserves_accepted_inputs_and_tool_restrictions():
+    manifest = read_result(json.dumps([input_row('art_up')]))
+    sandbox = FakeSandbox([manifest, read_result('已验收正文')])
+    agent, gateway = make_agent(
+        responses=[make_response('done')], sandbox=sandbox, tools=['file_read', 'file_write'],
+    )
+    feedback = QualityResult(passed=False, layer='impact', feedback='不要覆盖上游文件')
+    contract = make_contract(
+        input_artifacts=['art_up'], retry_attempt=2, retry_feedback=feedback,
+        constraints=ContractConstraints(forbidden_tools=['file_write']),
+    )
+    agent.execute(contract)
+    user = gateway.calls[0][1]['content']
+    assert '已验收正文' in user and '不要覆盖上游文件' in user
+    assert [tool['function']['name'] for tool in gateway.tools_calls[0]] == ['file_read']
+    paths = [args['path'] for _, args in sandbox.calls]
+    assert paths == ['inputs/manifest.json', 'inputs/art_up.txt']
 
 
 def test_input_prompt_reads_only_requested_files_and_isolates_consecutive_tasks():
