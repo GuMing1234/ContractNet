@@ -10,7 +10,11 @@ import json
 
 import pytest
 
-from contractnet.core.planner import MAX_TASKS, MIN_TASKS, VALID_TASK_TYPES, Planner
+from contractnet.core.planner import (
+    MAX_REPLAN_TASKS, MAX_TASKS, MIN_TASKS, VALID_TASK_TYPES, Planner,
+)
+from contractnet.core.types import Task
+
 
 GOOD_JSON = json.dumps([
     {"description": "设计 Todo 数据模型", "task_type": "design", "dependencies": []},
@@ -338,3 +342,163 @@ def test_plan_populates_depth_end_to_end():
     '''走完整 plan()：LLM 图与模板图都要带上 depth。'''
     assert [t.depth for t in plan_with(GOOD_JSON).tasks.values()] == [0, 1, 2, 2]
     assert [t.depth for t in Planner().plan('随便一个目标').tasks.values()] == [0, 1, 2, 2]
+
+
+# ──────────────────────────────────────────────
+# 重规划（replan）
+# ──────────────────────────────────────────────
+def replan_json(specs) -> str:
+    return json.dumps({'tasks': specs}, ensure_ascii=False)
+
+
+def spec(description, task_type='code', dependencies=()):
+    return {'description': description, 'task_type': task_type, 'dependencies': list(dependencies)}
+
+
+def failed_task(depth: int = 0) -> Task:
+    return Task(
+        description='实现 Todo 接口',
+        task_type='code',
+        input_artifacts=['art_upstream'],
+        depth=depth,
+    )
+
+
+def replan_with(response, task=None, reason='semantic: 验收不通过'):
+    planner = Planner(llm=FakeLLM(response))
+    task = task or failed_task()
+    dag, leaves = planner.replan(task, reason)
+    return planner, dag, leaves
+
+
+def test_replan_single_task_retries():
+    planner, dag, leaves = replan_with(replan_json([spec('整体重做这一条')]))
+    assert planner.last_strategy == 'llm'
+    assert planner.last_replan_strategy == 'retry'
+    assert len(dag.tasks) == 1
+    assert leaves == list(dag.tasks)
+
+
+def test_replan_multiple_tasks_splits():
+    planner, dag, leaves = replan_with(replan_json([
+        spec('设计契约', 'design'),
+        spec('实现接口逻辑', dependencies=[0]),
+        spec('补齐接口测试', 'test', [1]),
+    ]))
+    assert planner.last_strategy == 'llm'
+    assert planner.last_replan_strategy == 'split'
+    assert len(dag.tasks) == 3
+    assert edge_count(dag) == 2
+    assert len(leaves) == 1
+
+
+def test_replan_accepts_exactly_max_tasks():
+    planner, dag, _ = replan_with(replan_json(
+        [spec(f'第 {i} 件独立的事') for i in range(MAX_REPLAN_TASKS)]
+    ))
+    assert planner.last_strategy == 'llm'
+    assert len(dag.tasks) == MAX_REPLAN_TASKS
+
+
+def test_replan_without_llm_still_gives_one_task():
+    planner = Planner()
+    dag, leaves = planner.replan(failed_task(), 'semantic: 不达标')
+    assert planner.last_strategy == 'template'
+    assert len(dag.tasks) == 1
+    assert len(leaves) == 1
+
+
+BAD_OUTPUTS = [
+    ('空数组', replan_json([])),
+    ('超上限', replan_json([spec(f'第 {i} 件独立的事') for i in range(MAX_REPLAN_TASKS + 1)])),
+    ('依赖自己', replan_json([spec('整体重做', dependencies=[0])])),
+    ('依赖更后的任务', replan_json([spec('先做这件事', dependencies=[1]), spec('再做那件事')])),
+    ('依赖越界', replan_json([spec('整体重做', dependencies=[9])])),
+    ('依赖不是整数', replan_json([spec('整体重做', dependencies=['0'])])),
+    ('依赖不是数组', replan_json([
+        {'description': '整体重做', 'task_type': 'code', 'dependencies': 0},
+    ])),
+    ('缺 tasks 字段', json.dumps({'mode': 'split'}, ensure_ascii=False)),
+    ('描述为空', replan_json([spec(''), spec('真正要做的那件事')])),
+    ('整体不是 JSON', '模型今天不想输出 JSON'),
+]
+
+
+@pytest.mark.parametrize('label, response', BAD_OUTPUTS, ids=[label for label, _ in BAD_OUTPUTS])
+def test_replan_bad_output_falls_back_to_one_task(label, response):
+    '''任何一份不合格的方案都整份作废，退回「原粒度重做一条」，绝不带着半张图往下跑。'''
+    planner, dag, leaves = replan_with(response)
+    assert planner.last_strategy == 'fallback', label
+    assert len(dag.tasks) == 1, label
+    assert len(leaves) == 1, label
+
+
+def test_replan_llm_error_falls_back_and_keeps_task_type():
+    planner, dag, _ = replan_with(RuntimeError('连接超时'))
+    assert planner.last_strategy == 'fallback'
+    assert types_of(dag) == ['code']
+
+
+@pytest.mark.parametrize('specs', [
+    [spec('重新实现 Todo 接口'), spec('重新实现Todo接口！！')],
+    [spec('重新实现 Todo 接口'), spec('补一条空标题的单元测试', 'test'), spec('重新实现Todo接口。。')],
+], ids=['两条同句', '三条首尾同句'])
+def test_replan_rejects_same_task_twice(specs):
+    planner, dag, _ = replan_with(replan_json(specs))
+    assert planner.last_strategy == 'fallback'
+    assert len(dag.tasks) == 1
+
+
+def test_replan_allows_implement_and_its_test():
+    '''「实现 X」和「实现 X 测试」是两条真任务，不能被重复检测误杀。'''
+    planner, dag, _ = replan_with(replan_json([
+        spec('实现登录接口'),
+        spec('实现登录接口测试', 'test', [0]),
+    ]))
+    assert planner.last_strategy == 'llm'
+    assert len(dag.tasks) == 2
+
+
+@pytest.mark.parametrize('specs, leaf_count', [
+    ([spec('设计契约', 'design'), spec('实现接口逻辑', dependencies=[0]),
+      spec('补齐接口测试', 'test', [1])], 1),
+    ([spec('修状态机非法转移'), spec('补幂等键去重'), spec('补库存回滚')], 3),
+], ids=['串行链', '三条并列'])
+def test_replan_leaves_are_nodes_without_successors(specs, leaf_count):
+    '''叶子必须准确 —— Orchestrator 要把下游改接到它们身上，漏一个就卡死一条链。'''
+    _, dag, leaves = replan_with(replan_json(specs))
+    assert len(leaves) == leaf_count
+    depended = {dep for task in dag.tasks.values() for dep in task.depends_on}
+    assert set(leaves) == set(dag.tasks) - depended
+
+
+def test_replan_inherits_input_artifacts():
+    _, dag, _ = replan_with(replan_json([spec('整体重做这一条')]))
+    assert all(task.input_artifacts == ['art_upstream'] for task in dag.tasks.values())
+
+
+def test_replan_does_not_mutate_failed_task():
+    failed = failed_task()
+    before = failed.model_dump()
+    _, dag, _ = replan_with(replan_json([spec('整体重做这一条')]), task=failed)
+    assert failed.model_dump() == before
+    assert failed.task_id not in dag.tasks
+
+
+def test_replan_deep_failed_task_still_splits():
+    '''Planner 继承深度，调度器负责是否发起重规划。'''
+    planner, dag, _ = replan_with(
+        replan_json([
+            spec('先建表并落地 DAO'),
+            spec('再写 Service', dependencies=[0]),
+            spec('最后写 Controller', dependencies=[1]),
+        ]),
+        task=failed_task(depth=9),
+    )
+    assert planner.last_strategy == 'llm'
+    assert [task.depth for task in dag.tasks.values()] == [10, 11, 12]
+
+
+def test_initial_plan_accepts_a_dependency_chain_deeper_than_three():
+    specs = [spec(f'步骤 {i}', dependencies=[i - 1] if i else []) for i in range(5)]
+    assert [task.depth for task in plan_with(json.dumps(specs)).tasks.values()] == [0, 1, 2, 3, 4]
