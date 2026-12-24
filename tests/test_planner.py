@@ -502,3 +502,11 @@ def test_replan_deep_failed_task_still_splits():
 def test_initial_plan_accepts_a_dependency_chain_deeper_than_three():
     specs = [spec(f'步骤 {i}', dependencies=[i - 1] if i else []) for i in range(5)]
     assert [task.depth for task in plan_with(json.dumps(specs)).tasks.values()] == [0, 1, 2, 3, 4]
+
+
+def test_planner_preserves_commas_inside_json_strings():
+    description = '保留 "示例, }"、数组片段, ] 和反斜杠 \\'
+    array = f'[{json.dumps(spec(description), ensure_ascii=False)},]'
+    assert next(iter(plan_with(array).tasks.values())).description == description
+    _, replacement, _ = replan_with(f'{{"tasks":{array},}}')
+    assert next(iter(replacement.tasks.values())).description == description

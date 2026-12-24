@@ -45,6 +45,12 @@ MIN_TASKS = 3
 MAX_TASKS = 8
 
 MAX_REPLAN_TASKS = 3
+_JSON_STRING_OR_TRAILING_COMMA = re.compile(r'("(?:[^"\\]|\\.)*")|,\s*(?=[}\]])')
+
+
+def _strip_json_trailing_commas(text: str) -> str:
+    '''只移除 JSON 结构里的尾逗号，保留已匹配的完整字符串。'''
+    return _JSON_STRING_OR_TRAILING_COMMA.sub(lambda match: match[1] or '', text)
 
 
 class ReplanError(Exception):
@@ -129,7 +135,6 @@ class Planner:
         无法生成可改接的图时抛出 ReplanError。
         '''
         specs: list[dict] | None = None
-        source = 'template'
 
         if self.llm is not None:
             try:
@@ -159,9 +164,6 @@ class Planner:
         self.last_strategy = source
         return dag, leaves
 
-    # ──────────────────────────────────────────
-    # 重规划辅助：解析校验 / prompt / 规则兜底 / 组装 / 叶子
-    # ──────────────────────────────────────────
     @staticmethod
     def _parse_json_object(raw: str) -> dict:
         '''从一段可能很脏的文本里抠出 JSON 对象（只认对象，不认数组）。'''
@@ -181,11 +183,8 @@ class Planner:
         if start == -1 or end == -1 or end < start:
             raise ValueError('输出里找不到 JSON 对象')
 
-        body = re.sub(r',\s*([}\]])', r'\1', text[start:end + 1])   # 容忍尾逗号
-        data = json.loads(body)
-        if not isinstance(data, dict):
-            raise ValueError('顶层不是对象')
-        return data
+        body = _strip_json_trailing_commas(text[start:end + 1])
+        return json.loads(body)
 
     def _parse_replan_output(self, raw: str) -> list[dict]:
         '''严格校验数量、描述及依赖，失败则由调用方走兜底。
@@ -341,8 +340,7 @@ class Planner:
         if start == -1 or end == -1 or end < start:
             raise ValueError('输出里找不到 JSON 数组')
 
-        body = text[start:end + 1]
-        body = re.sub(r',\s*([}\]])', r'\1', body)      # 容忍尾逗号
+        body = _strip_json_trailing_commas(text[start:end + 1])
 
         data = json.loads(body)
         if not isinstance(data, list):
