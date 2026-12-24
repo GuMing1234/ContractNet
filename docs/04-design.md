@@ -385,6 +385,8 @@ def update_status(self, task_id, status) -> None:
 | `constraints`         | `ContractConstraints` | 见下                               |
 | `deadline_steps`      | `int`                 | 最大执行步数                       |
 | `created_at`          | `float`               | —                                 |
+| `retry_attempt`       | `int`                 | 首次为 1，每次门控拒绝后的重试递增   |
+| `retry_feedback`      | `QualityResult \| None` | 最近一次门控拒绝的结果，首次为 None |
 
 **`ContractConstraints`（执行约束）**
 
