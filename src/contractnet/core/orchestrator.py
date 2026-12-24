@@ -22,6 +22,7 @@ from contractnet.core.types import (
     ContractConstraints,
     NoBidReason,
     Provenance,
+    QualityResult,
     RunResult,
     SystemStatus,
     Task,
@@ -110,6 +111,7 @@ class Orchestrator:
 
         produced: list[Artifact] = []
         relaxed: set[str] = set()      # 无人竞标只放宽重发一次（§3.3）；不写 Task 字段
+        feedback_by_task: dict[str, QualityResult] = {}  # 仅本轮门控失败的最近反馈
         with self._lock:
             self._stalled = False
             self._dispatched = False
@@ -136,7 +138,7 @@ class Orchestrator:
                     break
 
                 for task in ready:
-                    future = pool.submit(self._run_one, task, dag, relaxed)
+                    future = pool.submit(self._run_one, task, dag, relaxed, feedback_by_task)
                     pending[future] = task
                     submitted_at[future] = time.monotonic()
                     with self._lock:
@@ -409,12 +411,20 @@ class Orchestrator:
                 self._timed_out.add(task.task_id)
 
     # ──────────────────────────────────────────
-    def _run_one(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> _TaskResult:
+    def _run_one(
+        self, task: Task, dag: TaskDAG, relaxed: set[str],
+        feedback_by_task: dict[str, QualityResult] | None = None,
+    ) -> _TaskResult:
         '''记录一次任务尝试，返回待归档的产物或待校验的替代方案。'''
+        if feedback_by_task is None:
+            feedback_by_task = {}
         with get_tracer().span('task.run', task_id=task.task_id):
-            return self._run_one_body(task, dag, relaxed)
+            return self._run_one_body(task, dag, relaxed, feedback_by_task)
 
-    def _run_one_body(self, task: Task, dag: TaskDAG, relaxed: set[str]) -> _TaskResult:
+    def _run_one_body(
+        self, task: Task, dag: TaskDAG, relaxed: set[str],
+        feedback_by_task: dict[str, QualityResult],
+    ) -> _TaskResult:
         '''跑一个任务：造契约 → 竞标 → 执行 → 门控 → 归档/重试。'''
         with self._lock:
             if self._cancel_event.is_set() or task.task_id in self._timed_out:
@@ -428,7 +438,9 @@ class Orchestrator:
                 dag.update_status(task.task_id, TaskStatus.IMPOSSIBLE)
                 return None
             task.input_artifacts = [art.artifact_id for art in inputs]
-        contract = self._make_contract(task, relax=relax)
+            contract = self._make_contract(
+                task, relax=relax, retry_feedback=feedback_by_task.get(task.task_id),
+            )
 
         # 竞标与置 busy 必须是一个临界区：ADR-10 要求 busy 的 Agent 在竞标阶段就被过滤掉，
         # 不加锁的话两个线程会同时把同一个 Agent 授标（TOCTOU）。
@@ -492,16 +504,21 @@ class Orchestrator:
 
         # 不通过 → 重试，额度耗尽则重规划
         with self._lock:
-            if task.status is not TaskStatus.REVIEWING:
+            if task.status is not TaskStatus.REVIEWING or task.task_id in self._timed_out:
                 return None
             task.retry_count += 1
+            if self._cancel_event.is_set():
+                dag.update_status(task.task_id, TaskStatus.FAILED)
+                return None
             if task.retry_count < task.max_retries:
+                # 在重新置 PENDING 之前保存快照，避免并发任务混用或修改门控结果。
+                feedback_by_task[task.task_id] = result.model_copy(deep=True)
                 dag.update_status(task.task_id, TaskStatus.PENDING)
                 logger.info('任务 %s 重试 %d/%d', task.task_id, task.retry_count, task.max_retries)
                 return None
-            if task.depth >= MAX_REPLAN_DEPTH or self._cancel_event.is_set():
+            if task.depth >= MAX_REPLAN_DEPTH:
                 dag.update_status(task.task_id, TaskStatus.FAILED)
-                logger.warning('任务 %s 重试耗尽，深度达上限或已取消', task.task_id)
+                logger.warning('任务 %s 重试耗尽，深度达上限', task.task_id)
                 return None
             failed = task.model_copy(deep=True)
 
@@ -516,7 +533,9 @@ class Orchestrator:
 
     # ──────────────────────────────────────────
     @staticmethod
-    def _make_contract(task: Task, relax: bool) -> Contract:
+    def _make_contract(
+        task: Task, relax: bool, retry_feedback: QualityResult | None = None,
+    ) -> Contract:
         '''造契约。relax=True 时只放大资源，**不动 quality_threshold**（§4.2 / §5.1）。
 
         ⚠️ 只自动执行 scale 类建议（deadline_steps / max_tokens）。
@@ -537,6 +556,10 @@ class Orchestrator:
             input_artifacts=task.input_artifacts,
             constraints=constraints,
             deadline_steps=deadline_steps,
+            retry_attempt=task.retry_count + 1,
+            retry_feedback=(
+                retry_feedback.model_copy(deep=True) if retry_feedback is not None else None
+            ),
         )
 
     def _handle_no_bid(self, task: Task, dag: TaskDAG, award, relaxed: set[str]) -> None:

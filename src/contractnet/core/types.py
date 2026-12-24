@@ -207,6 +207,8 @@ class Contract(BaseModel):
     constraints: ContractConstraints = Field(default_factory=ContractConstraints)
     deadline_steps: int = 15
     created_at: float = Field(default_factory=time.time)
+    retry_attempt: int = Field(default=1, ge=1)
+    retry_feedback: QualityResult | None = None
 
 
 class Bid(BaseModel):

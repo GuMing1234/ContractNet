@@ -57,6 +57,9 @@ def test_retry_then_replace_and_run_downstream():
     assert 'semantic' in reason and '缺少校验' in reason
     contracts = [call.args[1] for call in orch.quality_gate.review.call_args_list]
     assert [c.task_id for c in contracts] == ['P', 'A', 'A', 'B1', 'B2', 'C', 'D']
+    assert contracts[2].retry_attempt == 2
+    assert contracts[2].retry_feedback.feedback == '缺少校验'
+    assert contracts[3].retry_attempt == 1 and contracts[3].retry_feedback is None
     upstream_id = dag.tasks['P'].output_artifact_id
     assert failed.input_artifacts == ['source', upstream_id]
     assert contracts[3].input_artifacts == ['source', upstream_id, 'extra']
