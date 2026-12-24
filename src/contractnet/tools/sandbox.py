@@ -58,7 +58,8 @@ class ToolSandbox:
     def materialize_inputs(self, artifacts: list[Artifact]) -> None:
         """把上游成果物复制到 <task>/inputs/ 并写 manifest.json。
 
-        Store 里的正本不受影响；重复 artifact_id 直接报错，不覆盖已有行。
+        Store 里的正本不受影响；重复 artifact_id、大小写不敏感的文件名冲突
+        和超过 max_file_write_bytes 的输入都在写入前直接报错。
         """
         inputs_dir = self._root / "inputs"
         if inputs_dir.is_symlink():
@@ -67,6 +68,7 @@ class ToolSandbox:
         rows: list[dict[str, str]] = []
         prepared: list[tuple[str, bytes]] = []
         seen: set[str] = set()
+        seen_files: set[str] = set()
         for artifact in artifacts:
             artifact_id = artifact.artifact_id
             if (
@@ -80,8 +82,18 @@ class ToolSandbox:
             seen.add(artifact_id)
 
             suffix = self._INPUT_EXTENSIONS.get(artifact.artifact_type, ".txt")
-            relative = f"inputs/{artifact_id}{suffix}"
-            prepared.append((relative, artifact.content.encode("utf-8")))
+            filename = f"{artifact_id}{suffix}"
+            file_key = filename.casefold()
+            if file_key in seen_files:
+                raise ValueError(f"输入成果物文件名冲突（大小写不敏感）: {filename}")
+            seen_files.add(file_key)
+
+            data = artifact.content.encode("utf-8")
+            if len(data) > self.limits.max_file_write_bytes:
+                raise ValueError(f"输入成果物 {artifact_id} 超过 max_file_write_bytes 限制")
+
+            relative = f"inputs/{filename}"
+            prepared.append((relative, data))
             rows.append(
                 {
                     "artifact_id": artifact_id,

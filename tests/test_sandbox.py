@@ -318,3 +318,59 @@ def test_materialize_inputs_rejects_duplicate_and_unsafe_ids(tmp_path):
     for bad_id in ("../evil", "a/b", "a\\b", "manifest", ""):
         with pytest.raises(ValueError, match="非法"):
             task.materialize_inputs([Artifact(artifact_id=bad_id, task_id="task_up", content="1")])
+
+
+def test_materialize_inputs_rejects_case_insensitive_filename_collision(tmp_path):
+    task = make(tmp_path).for_task("task_down")
+    artifacts = [
+        Artifact(
+            artifact_id="art_case",
+            task_id="task_up",
+            content="1",
+            artifact_type="text",
+        ),
+        Artifact(
+            artifact_id="ART_CASE",
+            task_id="task_up",
+            content="2",
+            artifact_type="text",
+        ),
+    ]
+
+    with pytest.raises(ValueError, match="文件名冲突"):
+        task.materialize_inputs(artifacts)
+    assert not (tmp_path / "task_down" / "inputs").exists()
+
+
+def test_materialize_inputs_enforces_max_file_write_bytes(tmp_path):
+    task = make(tmp_path, max_file_write_bytes=4).for_task("task_down")
+
+    with pytest.raises(ValueError, match="max_file_write_bytes"):
+        task.materialize_inputs(
+            [
+                Artifact(
+                    artifact_id="art_big",
+                    task_id="task_up",
+                    content="12345",
+                    artifact_type="text",
+                )
+            ]
+        )
+    assert not (tmp_path / "task_down" / "inputs").exists()
+
+
+def test_materialize_inputs_allows_exact_max_file_write_bytes(tmp_path):
+    task = make(tmp_path, max_file_write_bytes=4).for_task("task_down")
+
+    task.materialize_inputs(
+        [
+            Artifact(
+                artifact_id="art_ok",
+                task_id="task_up",
+                content="1234",
+                artifact_type="text",
+            )
+        ]
+    )
+
+    assert (tmp_path / "task_down" / "inputs" / "art_ok.txt").read_bytes() == b"1234"
