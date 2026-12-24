@@ -508,6 +508,7 @@ class QualityResult(BaseModel):
     feedback: str = ''               # 结构化反馈，会喂回给重试
     layer: str = ''                  # 'schema' | 'semantic' | 'impact' | 'none'
     details: list[LayerResult] = []  # 每层结果（含短路信息）
+    conflicts: list[Conflict] = []   # W6：L3/冲突证据（默认空）
 ```
 
 **`LayerResult`（每层一条）**
@@ -535,16 +536,35 @@ class ConflictType(str, Enum):
 
 **Conflict 实体**（定义在 `core/types.py`）
 
-| 字段              | 类型    | 说明                                            |
-| ----------------- | ------- | ----------------------------------------------- |
-| `conflict_id`   | `str` | `conf_<12hex>`                                |
-| `conflict_type` | `str` | 取 `ConflictType` 的 value。W6 收窄为枚举类型 |
-| `description`   | `str` | 供消解与日志使用                                |
+| 字段              | 类型           | 说明                                            |
+| ----------------- | -------------- | ----------------------------------------------- |
+| `conflict_id`     | `str`          | `conf_<12hex>`                                  |
+| `conflict_type`   | `ConflictType` | 五类冲突枚举；保留原有五种字符串值，现有比较兼容 |
+| `description`     | `str`          | 供消解与日志使用                                |
+| `task_ids`        | `list[str]`    | 涉及的任务 ID，默认空                           |
+| `artifact_ids`    | `list[str]`    | 涉及的成果物 ID，默认空                         |
+| `file_path`       | `str \| None`  | 文件写冲突时的规范化逻辑路径，默认 `None`       |
 
-`Resolution`（消解结论）在 W6 随消解策略一并定稿。
+**`DependencyEdge`（消解动作里的依赖边）**
 
-> **W2 明确**：`Resolution` **本次不冻结**。它依赖五种消解策略（串行化 / 定义方先行 / 并行对比取优 / 回滚等待 / 强制终止），
-> 策略没实现之前定形状只能靠猜。`conflict.py` 里原写「TODO(W2)」已改为 **TODO(W6)**，与本节一致。
+| 字段         | 类型   | 说明                         |
+| ------------ | ------ | ---------------------------- |
+| `task_id`    | `str`  | 等待方任务 ID                |
+| `depends_on` | `str`  | 被等待的任务 ID              |
+
+**`Resolution`（消解方案，W6 定稿）**
+
+| 字段                    | 类型                                                                         | 说明 |
+| ----------------------- | ---------------------------------------------------------------------------- | ---- |
+| `conflict_id`           | `str`                                                                        | 对应 `Conflict` 的 id |
+| `strategy`              | `Literal['serialize','define_first','compare','rollback_wait','terminate']`  | 消解策略 |
+| `dependency_edges`      | `list[DependencyEdge]`                                                       | 需新增的依赖边，默认空 |
+| `retry_task_ids`        | `list[str]`                                                                  | 需重跑的任务，默认空 |
+| `terminate_task_ids`    | `list[str]`                                                                  | 需强制终止的任务，默认空 |
+| `discard_artifact_ids`  | `list[str]`                                                                  | 需退役的违规产物，默认空 |
+| `preferred_artifact_id` | `str \| None`                                                                | `compare` 策略选中的产物，默认 `None` |
+
+> **W6 定稿**：`Resolution` 只描述消解策略与动作，由 `ConflictResolver.resolve()` 返回；实际校验并应用 DAG / 状态变更的是 Orchestrator（状态单一写方）。
 
 > 设计约束：`interface_mismatch` 与 `semantic_contradiction` 两类冲突实现成本较高，
 > 常见做法是只实现消解分支而省略检测分支，导致这两类冲突实际无法被发现。本项目要求五类检测全部落地（见 §5.6）。
