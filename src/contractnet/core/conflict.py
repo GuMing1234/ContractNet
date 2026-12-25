@@ -5,6 +5,7 @@ W6 实现五类冲突检测与 Resolution 方案；只读 dag/store，不改 DAG
 
 from __future__ import annotations
 
+import ast
 import posixpath
 
 from contractnet.core.types import (
@@ -79,6 +80,86 @@ def _consumed(producer: Artifact, consumer: Artifact) -> bool:
         pp is not None and cp is not None and cp.produced_by in pp.consumed_by
     )
 
+def _function_defs(source: str) -> dict[str, dict]:
+    '''提取模块顶层函数定义的参数结构；解析失败返回空字典。'''
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {}
+    defs: dict[str, dict] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        a = node.args
+        posonly = [x.arg for x in a.posonlyargs]
+        pos = posonly + [x.arg for x in a.args]
+        kwonly = [x.arg for x in a.kwonlyargs]
+        defs[node.name] = {
+            'pos': pos,
+            'posonly': posonly,
+            'required': len(pos) - len(a.defaults),
+            'vararg': a.vararg is not None,
+            'kwonly': set(kwonly),
+            'kw_required': {
+                n for n, d in zip(kwonly, a.kw_defaults, strict=True) if d is None
+            },
+            'kwarg': a.kwarg is not None,
+        }
+    return defs
+
+
+def _calls(source: str) -> list[tuple[str, ast.Call]]:
+    '''提取源码中所有具名调用（Name 或 Attribute 形式）；解析失败返回空列表。'''
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    out: list[tuple[str, ast.Call]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            out.append((node.func.id, node))
+        elif isinstance(node.func, ast.Attribute):
+            out.append((node.func.attr, node))
+    return out
+
+
+def _call_mismatch(call: ast.Call, sig: dict) -> str | None:
+    '''检查一次调用是否与函数定义不兼容；兼容返回 None。'''
+    if any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    if any(kw.arg is None for kw in call.keywords):
+        return None
+    pos_count = len(call.args)
+    kw_names = [kw.arg for kw in call.keywords]
+    if len(set(kw_names)) != len(kw_names):
+        return '重复关键字参数'
+    if pos_count > len(sig['pos']) and not sig['vararg']:
+        return f'位置参数过多（{pos_count} > {len(sig["pos"])}）'
+    for name in kw_names:
+        if name in sig['posonly']:
+            return f'仅位置参数 {name} 不能按关键字传递'
+    allowed_kw = (set(sig['pos']) - set(sig['posonly'])) | sig['kwonly']
+    if not sig['kwarg']:
+        unknown = sorted(set(kw_names) - allowed_kw)
+        if unknown:
+            return f'未知关键字参数 {unknown}'
+    for idx, name in enumerate(sig['pos']):
+        if idx < pos_count and name in kw_names and name not in sig['posonly']:
+            return f'参数 {name} 被重复传值'
+    for idx in range(sig['required']):
+        name = sig['pos'][idx]
+        if idx < pos_count:
+            continue
+        if name not in sig['posonly'] and name in kw_names:
+            continue
+        return f'缺少必需参数 {name}'
+    missing_kwonly = sorted(sig['kw_required'] - set(kw_names))
+    if missing_kwonly:
+        return f'缺少必需关键字参数 {missing_kwonly}'
+    return None
+
 class ConflictResolver:
     def detect(self, dag: TaskDAG, store=None) -> list[Conflict]:
         '''检测当前 DAG 与 store 有效成果物中的冲突；不修改任何状态。'''
@@ -90,6 +171,7 @@ class ConflictResolver:
             ]
         return [
             *self._file_write(dag, arts),
+            *self._interface_mismatches(dag, arts),
             *self._dependency_violations(dag, store),
             *self._deadlocks(dag),
         ]
@@ -99,6 +181,19 @@ class ConflictResolver:
         ctype = ConflictType(conflict.conflict_type)
         if ctype is ConflictType.FILE_WRITE:
             return self._resolve_file_write(conflict, dag)
+        if ctype is ConflictType.INTERFACE_MISMATCH:
+            if len(conflict.task_ids) < 2:
+                return Resolution(conflict_id=conflict.conflict_id, strategy='define_first')
+            def_id, caller_id = conflict.task_ids[:2]
+            edges: list[DependencyEdge] = []
+            if not _depends_on(dag, caller_id, def_id):
+                edges.append(DependencyEdge(task_id=caller_id, depends_on=def_id))
+            return Resolution(
+                conflict_id=conflict.conflict_id,
+                strategy='define_first',
+                dependency_edges=edges,
+                retry_task_ids=[caller_id],
+            )
         if ctype is ConflictType.DEPENDENCY_VIOLATION:
             task = dag.tasks.get(conflict.task_ids[0]) if conflict.task_ids else None
             own_output = (
@@ -157,6 +252,53 @@ class ConflictResolver:
                         file_path=p,
                         description=f'文件写冲突：{x.task_id} 与 {y.task_id} 都写了 {p}',
                     ))
+        return out
+
+    def _interface_mismatches(self, dag: TaskDAG, arts: list[Artifact]) -> list[Conflict]:
+        code_by_task: dict[str, list[Artifact]] = {}
+        by_id = {a.artifact_id: a for a in arts}
+        for a in arts:
+            if a.artifact_type == 'code' and a.task_id in dag.tasks:
+                code_by_task.setdefault(a.task_id, []).append(a)
+        out: list[Conflict] = []
+        seen: set[tuple[str, str, str]] = set()
+        for caller_id in sorted(dag.tasks):
+            caller = dag.tasks[caller_id]
+            if caller_id not in code_by_task:
+                continue
+            related = set(caller.depends_on)
+            for aid in caller.input_artifacts:
+                art = by_id.get(aid)
+                if art is not None:
+                    related.add(art.task_id)
+            for def_id in sorted(related):
+                if def_id == caller_id or def_id not in code_by_task:
+                    continue
+                for def_art in code_by_task[def_id]:
+                    defs = _function_defs(def_art.content)
+                    if not defs:
+                        continue
+                    for call_art in code_by_task[caller_id]:
+                        for name, call in _calls(call_art.content):
+                            sig = defs.get(name)
+                            if sig is None:
+                                continue
+                            reason = _call_mismatch(call, sig)
+                            if reason is None:
+                                continue
+                            key = (def_id, caller_id, name)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            out.append(Conflict(
+                                conflict_type=ConflictType.INTERFACE_MISMATCH,
+                                task_ids=[def_id, caller_id],
+                                artifact_ids=[def_art.artifact_id, call_art.artifact_id],
+                                description=(
+                                    f'接口不一致：任务 {caller_id} 调用任务 {def_id} '
+                                    f'的 {name} 与定义不匹配（{reason}）'
+                                ),
+                            ))
         return out
 
     def _dependency_violations(self, dag: TaskDAG, store) -> list[Conflict]:
