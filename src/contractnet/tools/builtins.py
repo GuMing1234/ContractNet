@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,6 +96,62 @@ def list_dir(path: str, max_depth: int = 3) -> str:
     return "\n".join(lines)
 
 
+def _bash_executable() -> str:
+    """返回可用的 bash 绝对路径；Windows 上优先 Git Bash，避免误用 WSL bash.exe。"""
+    if os.name != "nt":
+        found = shutil.which("bash")
+        if found is None:
+            raise ToolError("未找到 bash 可执行文件")
+        return found
+
+    candidates: list[Path] = []
+    override = os.environ.get("GIT_BASH")
+    if override:
+        candidates.append(Path(override))
+
+    git = shutil.which("git")
+    if git:
+        git_path = Path(git).resolve()
+        for root in (git_path.parent.parent, git_path.parent):
+            candidates.extend(
+                [
+                    root / "bin" / "bash.exe",
+                    root / "usr" / "bin" / "bash.exe",
+                ]
+            )
+
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(key)
+        if base:
+            candidates.extend(
+                [
+                    Path(base) / "Git" / "bin" / "bash.exe",
+                    Path(base) / "Git" / "usr" / "bin" / "bash.exe",
+                ]
+            )
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.extend(
+            [
+                Path(local) / "Programs" / "Git" / "bin" / "bash.exe",
+                Path(local) / "Programs" / "Git" / "usr" / "bin" / "bash.exe",
+            ]
+        )
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise ToolError("Windows 上未找到 Git Bash（bash.exe）")
+
+
+def _shell_env() -> dict[str, str]:
+    """确保 shell 里的 python 指向当前解释器（Windows Git Bash 常见找不到 python）。"""
+    env = os.environ.copy()
+    python_dir = str(Path(sys.executable).resolve().parent)
+    env["PATH"] = python_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def code_run(
     code: str,
     language: str = "python",
@@ -103,13 +161,21 @@ def code_run(
 ) -> BuiltinResult:
     """执行一段代码，返回 (stdout+stderr, 退出码)；超时抛 ToolError。"""
     lang = (language or "python").lower()
+    env = None
     if lang in _PYTHON_LANGS:
         cmd = [sys.executable, "-c", code]
     elif lang in _SHELL_LANGS:
-        cmd = ["bash", "-c", code]
+        cmd = [_bash_executable(), "-c", code]
+        env = _shell_env()
     else:
         raise ToolError(f"不支持的语言: {language}")
-    return _run(cmd, timeout=timeout, cwd=cwd, max_output_chars=max_output_chars)
+    return _run(
+        cmd,
+        timeout=timeout,
+        cwd=cwd,
+        max_output_chars=max_output_chars,
+        env=env,
+    )
 
 
 def test_run(
@@ -128,6 +194,7 @@ def _run(
     timeout: float,
     cwd: str | None,
     max_output_chars: int | None = None,
+    env: dict[str, str] | None = None,
 ) -> BuiltinResult:
     with tempfile.TemporaryFile() as output:
         try:
@@ -136,6 +203,7 @@ def _run(
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 cwd=cwd,
+                env=env,
             )
         except OSError as exc:
             raise ToolError(f"执行失败: {exc}") from exc
