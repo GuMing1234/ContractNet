@@ -270,3 +270,14 @@ def test_file_write_resolve_does_not_repeat_existing_reverse_edge():
     assert res.strategy == 'serialize'
     assert res.dependency_edges == []
     assert res.retry_task_ids == ['task_a']
+
+def test_historical_input_artifact_passes():
+    task = Task(task_id='task_b', description='B', status=TaskStatus.REVIEWING,
+                input_artifacts=['art_hist'])
+    dag = make_dag(task)
+    store = StateStore()
+    store.save_artifact(make_artifact('old_task_x', 'art_hist'))
+    assert not [
+        c for c in ConflictResolver().detect(dag, store)
+        if c.conflict_type == ConflictType.DEPENDENCY_VIOLATION
+    ]

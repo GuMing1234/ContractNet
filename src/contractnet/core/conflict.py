@@ -179,11 +179,13 @@ class ConflictResolver:
                 for aid in sorted(set(task.input_artifacts)):
                     art = store.get_artifact(aid)
                     source = dag.tasks.get(art.task_id) if art is not None else None
-                    valid = (
-                        art is not None
-                        and source is not None
-                        and source.status is TaskStatus.DONE
-                        and source.output_artifact_id == aid
+                    # 生产任务不在当前 DAG → 允许 Store 中的有效历史产物作为显式输入
+                    valid = art is not None and (
+                        source is None
+                        or (
+                            source.status is TaskStatus.DONE
+                            and source.output_artifact_id == aid
+                        )
                     )
                     if not valid:
                         out.append(Conflict(
