@@ -10,9 +10,18 @@ import pytest
 from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
+from contractnet.core.conflict import ConflictResolver
 from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.quality_gate import QualityGate
-from contractnet.core.types import Artifact, LLMResponse, QualityResult, Task, TaskDAG, ToolCall
+from contractnet.core.types import (
+    Artifact,
+    ConflictType,
+    LLMResponse,
+    QualityResult,
+    Task,
+    TaskDAG,
+    ToolCall,
+)
 from contractnet.tools.sandbox import ToolSandbox
 
 
@@ -77,6 +86,65 @@ def test_parallel_agents_import_their_own_file(root):
     assert not (workspace / 'solution.py').exists()
     for task in tasks:
         assert (workspace / task.task_id / 'solution.py').is_file()
+
+
+@pytest.mark.parametrize('second_path, reply, expected', [
+    ('src/./app.py', 'source', 'src/app.py'),
+    ('src/app.py', 'fenced', 'src/app.py'),
+    ('other/app.py', 'source', 'other/app.py'),
+    ('src/app.py', 'summary', None),
+])
+def test_archived_agent_writes_supply_logical_conflict_paths(root, second_path, reply, expected):
+    first = Task(task_id='a', task_type='code', description='生成代码')
+    second = Task(task_id='b', task_type='test', description='生成测试')
+    orch = make_orch(first, second)
+    for task, path in [(first, 'src/app.py'), (second, second_path)]:
+        source = f'MARKER = {task.task_id!r}'
+        answer = source
+        calls = []
+        if task is second and reply == 'fenced':
+            log = Path(root.workspace) / task.task_id / 'trace.log'
+            calls.append(ToolCall(
+                id='log', name='file_write', args={'path': str(log), 'content': 'ok'},
+            ))
+            answer = f'```python\n{source}\n```'
+            source += '\r\n'
+        elif task is second and reply == 'summary':
+            answer = '仅报告完成'
+        calls.append(ToolCall(
+            id='write', name='file_write', args={'path': path, 'content': source},
+        ))
+        gateway = Mock()
+        gateway.chat.side_effect = [
+            LLMResponse(content='', tool_calls=calls), LLMResponse(content=answer),
+        ]
+        orch.register(BaseAgent(
+            task.task_id, task.task_id, [task.task_type], llm=gateway, sandbox=root,
+            tools=['file_write'],
+        ))
+
+    result = orch.run('同一逻辑路径的文件写冲突')
+
+    assert result.success
+    for task, path in [(first, 'src/app.py'), (second, second_path)]:
+        actual = Path(root.workspace) / task.task_id / path
+        suffix = '\r\n' if task is second and reply == 'fenced' else ''
+        assert actual.read_bytes() == f'MARKER = {task.task_id!r}{suffix}'.encode()
+    if reply == 'fenced':
+        assert (Path(root.workspace) / 'b/trace.log').read_bytes() == b'ok'
+    assert orch.store.get_artifact(first.output_artifact_id).file_path == 'src/app.py'
+    assert orch.store.get_artifact(second.output_artifact_id).file_path == expected
+    dag = orch.planner.plan.return_value
+    conflicts = [
+        c for c in ConflictResolver().detect(dag, orch.store)
+        if c.conflict_type == ConflictType.FILE_WRITE
+    ]
+    if expected == 'src/app.py':
+        (conflict,) = conflicts
+        assert conflict.file_path == 'src/app.py' and conflict.task_ids == ['a', 'b']
+        assert conflict.artifact_ids == [first.output_artifact_id, second.output_artifact_id]
+    else:
+        assert not conflicts
 
 
 def test_retry_reuses_task_directory_and_next_task_starts_at_root(root):

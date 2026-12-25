@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import os
 from tempfile import TemporaryDirectory
 
 import pytest
@@ -147,6 +148,7 @@ def test_execute_without_tools_returns_artifact():
     assert artifact.task_id == contract.task_id
     assert artifact.content == '最终答案'
     assert artifact.quality is None
+    assert artifact.file_path is None
     assert [m['role'] for m in gateway.calls[0]] == ['system', 'user']
     assert contract.description in gateway.calls[0][1]['content']
 
@@ -477,6 +479,199 @@ def test_offline_agent_keeps_placeholder_with_input_ids():
 
     assert contract.description in artifact.content
     assert artifact.quality is None
+
+
+def write_call(path, content, call_id='write'):
+    return make_call(call_id, 'file_write', {'path': path, 'content': content})
+
+
+def test_file_path_matches_prepared_output_and_preserves_tool_feedback():
+    source = 'def answer(): return 42'
+    sandbox = FakeSandbox([ToolResult(tool_name='file_write', success=True, content='已写入')])
+    agent, gateway = make_agent(
+        tools=['file_write'], sandbox=sandbox,
+        responses=[
+            make_response(tool_calls=[write_call(r'.\src\./answer.py', source)]),
+            make_response(f'```python\n{source}\n```'),
+        ],
+    )
+
+    artifact = agent.execute(make_contract())
+
+    assert artifact.file_path == 'src/answer.py'
+    assert artifact.content == source and artifact.artifact_type == 'code'
+    assert gateway.calls[1][-1] == {'role': 'tool', 'tool_call_id': 'write', 'content': '已写入'}
+    assert len(sandbox.calls) == 1
+
+
+@pytest.mark.parametrize('path', [
+    '', '  ', '.', '..', '../bad.py', 'a/../../bad.py', '/tmp/app.py', 'app.py.', 'dir /a.py',
+    r'C:\tmp\app.py', 'C:app.py', r'\\server\share\file', None,
+])
+def test_untrusted_path_is_not_evidence_even_if_tool_reports_success(path):
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response(tool_calls=[write_call(path, 'done')]), make_response('done'),
+    ])
+    assert agent.execute(make_contract()).file_path is None
+
+
+@pytest.mark.parametrize('first, second, expected', [
+    (('a.txt', 'done'), ('b.txt', 'other'), 'a.txt'),
+    (('a.txt', 'done'), ('b.txt', 'done'), None),
+    (('a.txt', 'done'), ('./a.txt', 'overwritten'), None),
+    (('a.txt', 'old'), ('./a.txt', 'done'), 'a.txt'),
+    (('a.txt', 'done '), ('b.txt', 'other'), None),
+    ((None, 'other'), ('a.txt', 'done'), 'a.txt'),
+    (('a.txt', 'done'), ('../bad.txt', 'other'), 'a.txt'),
+    (('src/a.txt', 'done'), ('src/a.txt.', 'other'), None),
+    (('src/a.txt', 'done'), ('src. /a.txt', 'other'), None),
+    (('src/a.txt', 'done'), ('log.txt.', 'other'), 'src/a.txt'),
+    (('src/a.txt.', 'old'), ('src/a.txt', 'done'), 'src/a.txt'),
+    (('a.txt', 'done\n'), ('b.txt', 'other'), None),
+])
+def test_file_path_needs_one_matching_latest_write(first, second, expected):
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response(tool_calls=[write_call(*first, 'first'), write_call(*second, 'second')]),
+        make_response('done'),
+    ])
+    assert agent.execute(make_contract()).file_path == expected
+
+
+@pytest.mark.parametrize('written, matches', [
+    ('x = 1\ny = 2\n', True),
+    ('x = 1\r\ny = 2', True),
+    ('x = 1\r\ny = 2\r\n', True),
+    ('x = 1\ny = 2\n\n', False),
+    ('x = 1\ny = 2 ', False),
+    ('x = 1\n    y = 2', False),
+])
+def test_fenced_code_compares_line_endings_without_changing_artifact(written, matches):
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response(tool_calls=[write_call('src/app.py', written)]),
+        make_response('```python\r\nx = 1\r\ny = 2\r\n```'),
+    ])
+    artifact = agent.execute(make_contract())
+    assert artifact.content == 'x = 1\ny = 2'
+    assert artifact.file_path == ('src/app.py' if matches else None)
+
+
+def test_equivalent_code_in_two_files_stays_ambiguous():
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response(tool_calls=[
+            write_call('a.py', 'x = 1', 'a'), write_call('b.py', 'x = 1\r\n', 'b'),
+        ]),
+        make_response('x = 1'),
+    ])
+    assert agent.execute(make_contract()).file_path is None
+
+
+@pytest.mark.parametrize('absolute, first, expected', [
+    ('trace.log', True, 'src/app.py'),
+    ('other/app.py', False, 'src/app.py'),
+    ('src/app.py', True, 'src/app.py'),
+    ('src/app.py', False, None),
+])
+def test_absolute_write_only_invalidates_its_target(tmp_path, absolute, first, expected):
+    relative = write_call('src/app.py', 'x = 1', 'source')
+    other = write_call(str(tmp_path / absolute), 'x = 2', 'other')
+    calls = [other, relative] if first else [relative, other]
+    agent, _ = make_agent(
+        tools=['file_write'], sandbox=ToolSandbox(str(tmp_path)),
+        responses=[make_response(tool_calls=calls), make_response('x = 1')],
+    )
+    assert agent.execute(make_contract()).file_path == expected
+    assert (tmp_path / 'src/app.py').read_text(encoding='utf-8') == (
+        'x = 1' if expected else 'x = 2'
+    )
+    assert (tmp_path / absolute).is_file()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='验证 Windows 实际文件别名覆盖')
+@pytest.mark.parametrize('alias', ['src/app.py.', 'src./app.py', 'src/app.py ', 'SRC/APP.PY'])
+def test_windows_alias_cannot_leave_stale_evidence(tmp_path, alias):
+    calls = [write_call('src/app.py', 'x = 1'), write_call(alias, 'x = 2', 'overwrite')]
+    agent, _ = make_agent(
+        tools=['file_write'], sandbox=ToolSandbox(str(tmp_path)),
+        responses=[make_response(tool_calls=calls), make_response('x = 1')],
+    )
+    artifact = agent.execute(make_contract())
+    assert (tmp_path / 'src/app.py').read_text(encoding='utf-8') == 'x = 2'
+    assert artifact.file_path is None
+
+
+def test_fenced_json_matches_crlf_without_rewriting_the_output():
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response(tool_calls=[write_call('out.json', '[\r\n  1\r\n]\r\n')]),
+        make_response('```json\n[\n  1\n]\n```'),
+    ])
+    artifact = agent.execute(make_contract())
+    assert artifact.content == '[\n  1\n]' and artifact.file_path == 'out.json'
+
+
+def test_failed_overwrite_does_not_replace_successful_write():
+    sandbox = FakeSandbox([
+        ToolResult(tool_name='file_write', success=True, content='OK'),
+        ToolResult(tool_name='file_write', success=False, content='写入失败'),
+    ])
+    agent, _ = make_agent(tools=['file_write'], sandbox=sandbox, responses=[
+        make_response(tool_calls=[write_call('out.txt', 'first')]),
+        make_response(tool_calls=[write_call('out.txt', 'second', 'again')]),
+        make_response('first'),
+    ])
+    assert agent.execute(make_contract()).file_path == 'out.txt'
+
+
+def test_last_tool_round_is_not_a_final_answer():
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response('draft', [write_call('out.txt', 'draft')]),
+    ])
+    artifact = agent.execute(make_contract(deadline_steps=1))
+    assert artifact.content == 'draft' and artifact.file_path is None
+
+
+def test_matching_read_does_not_count_as_a_write():
+    agent, _ = make_agent(
+        tools=['file_read'], sandbox=FakeSandbox([read_result('done')]),
+        responses=[
+            make_response(tool_calls=[make_call('read', 'file_read', {'path': 'out.txt'})]),
+            make_response('done'),
+        ],
+    )
+    assert agent.execute(make_contract()).file_path is None
+
+
+@pytest.mark.parametrize('failure', ['denied', 'bad_args', 'failed', 'exception'])
+def test_unsuccessful_write_cannot_supply_a_path(failure, monkeypatch):
+    sandbox = FakeSandbox([ToolResult(tool_name='file_write', success=False, content='OK')])
+    if failure == 'exception':
+        def broken_write(tool_name, args):
+            raise RuntimeError('写入异常')
+
+        monkeypatch.setattr(sandbox, 'execute', broken_write)
+    call = write_call('out.txt', 'done')
+    if failure == 'bad_args':
+        call.args_error = '参数无效'
+    agent, gateway = make_agent(tools=['file_write'], sandbox=sandbox, responses=[
+        make_response(tool_calls=[call]), make_response('done'),
+    ])
+    forbidden = ['file_write'] if failure == 'denied' else []
+    contract = make_contract(constraints=ContractConstraints(forbidden_tools=forbidden))
+
+    assert agent.execute(contract).file_path is None
+    if failure in ('denied', 'bad_args'):
+        assert sandbox.calls == []
+    if failure != 'failed':
+        assert gateway.calls[1][-1]['content'].startswith('Error:')
+
+
+def test_file_path_does_not_leak_between_retries_or_tasks():
+    agent, _ = make_agent(tools=['file_write'], responses=[
+        make_response(tool_calls=[write_call('out.txt', 'done')]),
+        make_response('done'), make_response('done'), make_response('done'),
+    ])
+    assert agent.execute(make_contract()).file_path == 'out.txt'
+    assert agent.execute(make_contract(retry_attempt=2)).file_path is None
+    assert agent.execute(make_contract(task_id='other')).file_path is None
 
 
 def test_execute_replays_two_tool_calls():
