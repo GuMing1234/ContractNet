@@ -270,3 +270,91 @@ def test_file_write_resolve_does_not_repeat_existing_reverse_edge():
     assert res.strategy == 'serialize'
     assert res.dependency_edges == []
     assert res.retry_task_ids == ['task_a']
+
+def test_interface_mismatch_detected_and_define_first():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b', depends_on=['task_a'])
+    dag = make_dag(a, b)
+    store = StateStore()
+    def_art = make_artifact('task_a', 'art_a')
+    def_art.content = 'def add(x, y):\n    return x + y\n'
+    call_art = make_artifact('task_b', 'art_b')
+    call_art.content = 'from inputs.art_a import add\nresult = add(1)\n'
+    store.save_artifact(def_art)
+    store.save_artifact(call_art)
+    im = [
+        c for c in ConflictResolver().detect(dag, store)
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
+    assert len(im) == 1
+    assert im[0].task_ids == ['task_a', 'task_b']
+    assert im[0].artifact_ids == ['art_a', 'art_b']
+    res = ConflictResolver().resolve(im[0], dag)
+    assert res.strategy == 'define_first'
+    assert res.dependency_edges == []
+    assert res.retry_task_ids == ['task_b']
+
+
+def test_interface_mismatch_via_input_artifact_adds_edge():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b', input_artifacts=['art_a'])
+    dag = make_dag(a, b)
+    store = StateStore()
+    def_art = make_artifact('task_a', 'art_a')
+    def_art.content = 'def f(x, y):\n    return x + y\n'
+    call_art = make_artifact('task_b', 'art_b')
+    call_art.content = 'result = f(1)\n'
+    store.save_artifact(def_art)
+    store.save_artifact(call_art)
+    im = [
+        c for c in ConflictResolver().detect(dag, store)
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
+    assert len(im) == 1
+    res = ConflictResolver().resolve(im[0], dag)
+    assert res.strategy == 'define_first'
+    edges = [(e.task_id, e.depends_on) for e in res.dependency_edges]
+    assert edges == [('task_b', 'task_a')]
+    assert res.retry_task_ids == ['task_b']
+
+
+def test_same_name_interface_without_relation_not_conflict():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b')
+    dag = make_dag(a, b)
+    store = StateStore()
+    def_art = make_artifact('task_a', 'art_a')
+    def_art.content = 'def f(x, y):\n    return x + y\n'
+    call_art = make_artifact('task_b', 'art_b')
+    call_art.content = 'def f(x):\n    return x\n\nresult = f(1)\n'
+    store.save_artifact(def_art)
+    store.save_artifact(call_art)
+    assert not [
+        c for c in ConflictResolver().detect(dag, store)
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
+
+
+def test_interface_compatible_call_passes():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b', depends_on=['task_a'])
+    dag = make_dag(a, b)
+    store = StateStore()
+    def_art = make_artifact('task_a', 'art_a')
+    def_art.content = 'def add(x, y=1):\n    return x + y\n'
+    call_art = make_artifact('task_b', 'art_b')
+    call_art.content = 'result = add(1)\n'
+    store.save_artifact(def_art)
+    store.save_artifact(call_art)
+    assert not [
+        c for c in ConflictResolver().detect(dag, store)
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
