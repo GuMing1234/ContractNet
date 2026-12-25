@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from contractnet.core.types import SandboxLimits
+from contractnet.core.types import Artifact, SandboxLimits
 from contractnet.tools import builtins as builtin_tools
 from contractnet.tools.sandbox import ToolSandbox
 
@@ -205,3 +206,171 @@ def test_for_task_rejects_unsafe_task_id(tmp_path):
     for bad in ("", "../escape", "a/b", "a\\b", "..", ".", "/abs"):
         with pytest.raises(ValueError):
             base.for_task(bad)
+
+
+def test_materialize_inputs_writes_files_and_manifest(tmp_path):
+    task = make(tmp_path).for_task("task_downstream")
+    artifacts = [
+        Artifact(
+            artifact_id="art_code",
+            task_id="task_up",
+            content="def add(a, b):\n    return a + b\n",
+            artifact_type="code",
+        ),
+        Artifact(
+            artifact_id="art_data",
+            task_id="task_up",
+            content='{"x": 1}',
+            artifact_type="data",
+        ),
+        Artifact(
+            artifact_id="art_report",
+            task_id="task_up",
+            content="# report",
+            artifact_type="report",
+        ),
+        Artifact(
+            artifact_id="art_other",
+            task_id="task_up",
+            content="raw",
+            artifact_type="custom",
+        ),
+    ]
+
+    task.materialize_inputs(artifacts)
+
+    inputs = tmp_path / "task_downstream" / "inputs"
+    assert (inputs / "art_code.py").read_bytes() == artifacts[0].content.encode("utf-8")
+    assert (inputs / "art_data.json").read_text(encoding="utf-8") == '{"x": 1}'
+    assert (inputs / "art_report.md").read_text(encoding="utf-8") == "# report"
+    assert (inputs / "art_other.txt").read_text(encoding="utf-8") == "raw"
+
+    manifest = json.loads((inputs / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["artifacts"] == [
+        {
+            "artifact_id": "art_code",
+            "task_id": "task_up",
+            "artifact_type": "code",
+            "path": "inputs/art_code.py",
+        },
+        {
+            "artifact_id": "art_data",
+            "task_id": "task_up",
+            "artifact_type": "data",
+            "path": "inputs/art_data.json",
+        },
+        {
+            "artifact_id": "art_report",
+            "task_id": "task_up",
+            "artifact_type": "report",
+            "path": "inputs/art_report.md",
+        },
+        {
+            "artifact_id": "art_other",
+            "task_id": "task_up",
+            "artifact_type": "custom",
+            "path": "inputs/art_other.txt",
+        },
+    ]
+
+
+def test_materialized_code_input_can_be_imported_by_downstream(tmp_path):
+    task = make(tmp_path).for_task("task_down")
+    task.materialize_inputs(
+        [
+            Artifact(
+                artifact_id="art_up",
+                task_id="task_up",
+                content="def unique_add(a, b):\n    return a + b\n",
+                artifact_type="code",
+            )
+        ]
+    )
+
+    result = task.execute(
+        "code_run",
+        {
+            "code": (
+                "from inputs.art_up import unique_add\n"
+                "assert unique_add(2, 3) == 5\n"
+                "print('W6_OK')\n"
+            ),
+            "language": "python",
+        },
+    )
+
+    assert result.success is True
+    assert "W6_OK" in result.content
+
+
+def test_materialize_inputs_rejects_duplicate_and_unsafe_ids(tmp_path):
+    task = make(tmp_path).for_task("task_downstream")
+
+    with pytest.raises(ValueError, match="重复"):
+        task.materialize_inputs(
+            [
+                Artifact(artifact_id="art_dup", task_id="task_up", content="1"),
+                Artifact(artifact_id="art_dup", task_id="task_up", content="2"),
+            ]
+        )
+    assert not (tmp_path / "task_downstream" / "inputs" / "art_dup.txt").exists()
+
+    for bad_id in ("../evil", "a/b", "a\\b", "manifest", ""):
+        with pytest.raises(ValueError, match="非法"):
+            task.materialize_inputs([Artifact(artifact_id=bad_id, task_id="task_up", content="1")])
+
+
+def test_materialize_inputs_rejects_case_insensitive_filename_collision(tmp_path):
+    task = make(tmp_path).for_task("task_down")
+    artifacts = [
+        Artifact(
+            artifact_id="art_case",
+            task_id="task_up",
+            content="1",
+            artifact_type="text",
+        ),
+        Artifact(
+            artifact_id="ART_CASE",
+            task_id="task_up",
+            content="2",
+            artifact_type="text",
+        ),
+    ]
+
+    with pytest.raises(ValueError, match="文件名冲突"):
+        task.materialize_inputs(artifacts)
+    assert not (tmp_path / "task_down" / "inputs").exists()
+
+
+def test_materialize_inputs_enforces_max_file_write_bytes(tmp_path):
+    task = make(tmp_path, max_file_write_bytes=4).for_task("task_down")
+
+    with pytest.raises(ValueError, match="max_file_write_bytes"):
+        task.materialize_inputs(
+            [
+                Artifact(
+                    artifact_id="art_big",
+                    task_id="task_up",
+                    content="12345",
+                    artifact_type="text",
+                )
+            ]
+        )
+    assert not (tmp_path / "task_down" / "inputs").exists()
+
+
+def test_materialize_inputs_allows_exact_max_file_write_bytes(tmp_path):
+    task = make(tmp_path, max_file_write_bytes=4).for_task("task_down")
+
+    task.materialize_inputs(
+        [
+            Artifact(
+                artifact_id="art_ok",
+                task_id="task_up",
+                content="1234",
+                artifact_type="text",
+            )
+        ]
+    )
+
+    assert (tmp_path / "task_down" / "inputs" / "art_ok.txt").read_bytes() == b"1234"

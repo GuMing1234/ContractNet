@@ -11,11 +11,13 @@
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from contractnet.core.types import SandboxLimits, ToolResult
+from contractnet.core.types import Artifact, SandboxLimits, ToolResult
 from contractnet.tools import builtins as builtin_tools
 
 _TRUNCATED = "...[truncated]"
@@ -45,6 +47,74 @@ class ToolSandbox:
         if task_root.is_symlink():
             raise ValueError("task_id 不能指向符号链接")
         return ToolSandbox(workspace=str(task_root), limits=self.limits)
+
+    _INPUT_EXTENSIONS = {
+        "code": ".py",
+        "data": ".json",
+        "report": ".md",
+        "text": ".txt",
+    }
+
+    def materialize_inputs(self, artifacts: list[Artifact]) -> None:
+        """把上游成果物复制到 <task>/inputs/ 并写 manifest.json。
+
+        Store 里的正本不受影响；重复 artifact_id、大小写不敏感的文件名冲突
+        和超过 max_file_write_bytes 的输入都在写入前直接报错。
+        """
+        inputs_dir = self._root / "inputs"
+        if inputs_dir.is_symlink():
+            raise ValueError("inputs 目录不能是符号链接")
+
+        rows: list[dict[str, str]] = []
+        prepared: list[tuple[str, bytes]] = []
+        seen: set[str] = set()
+        seen_files: set[str] = set()
+        for artifact in artifacts:
+            artifact_id = artifact.artifact_id
+            if (
+                not isinstance(artifact_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", artifact_id)
+                or artifact_id.casefold() == "manifest"
+            ):
+                raise ValueError(f"非法的 artifact_id: {artifact_id!r}")
+            if artifact_id in seen:
+                raise ValueError(f"输入成果物 ID 重复: {artifact_id}")
+            seen.add(artifact_id)
+
+            suffix = self._INPUT_EXTENSIONS.get(artifact.artifact_type, ".txt")
+            filename = f"{artifact_id}{suffix}"
+            file_key = filename.casefold()
+            if file_key in seen_files:
+                raise ValueError(f"输入成果物文件名冲突（大小写不敏感）: {filename}")
+            seen_files.add(file_key)
+
+            data = artifact.content.encode("utf-8")
+            if len(data) > self.limits.max_file_write_bytes:
+                raise ValueError(f"输入成果物 {artifact_id} 超过 max_file_write_bytes 限制")
+
+            relative = f"inputs/{filename}"
+            prepared.append((relative, data))
+            rows.append(
+                {
+                    "artifact_id": artifact_id,
+                    "task_id": artifact.task_id,
+                    "artifact_type": artifact.artifact_type,
+                    "path": relative,
+                }
+            )
+
+        try:
+            inputs_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"创建 inputs 目录失败: {exc}") from exc
+
+        for relative, data in prepared:
+            self._resolve_path(relative).write_bytes(data)
+        manifest = {"artifacts": rows}
+        manifest_path = self._resolve_path("inputs/manifest.json")
+        manifest_path.write_bytes(
+            (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        )
 
     def execute(self, tool_name: str, args: dict) -> ToolResult:
         """执行一个工具调用，返回 ToolResult。
