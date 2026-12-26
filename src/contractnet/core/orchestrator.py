@@ -17,7 +17,11 @@ from graphlib import TopologicalSorter
 from contractnet.core.artifact_files import materialize_inputs
 from contractnet.core.auctioneer import RELAX_FACTOR
 from contractnet.core.types import (
+    ALLOWED_TRANSITIONS,
+    TERMINAL_STATUSES,
     Artifact,
+    Conflict,
+    ConflictType,
     Contract,
     ContractConstraints,
     NoBidReason,
@@ -51,6 +55,12 @@ RETRY_BACKOFF_SECONDS = 0.05
 MAX_BUSY_WAIT_SECONDS = float(DEFAULT_TASK_TIMEOUT_SECONDS)
 
 
+_ORDERED_RETRY = {
+    ConflictType.FILE_WRITE: 'serialize',
+    ConflictType.INTERFACE_MISMATCH: 'define_first',
+}
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -76,6 +86,7 @@ class Orchestrator:
         self._lock = threading.Lock()
         self._inflight: set[str] = set()  # 已 submit 未回收的 task_id，防止同一任务被重复派发
         self._timed_out: set[str] = set() # 已判定超时的 task_id，其后续状态写入一律忽略
+        self._serialized_inputs: dict[str, set[str]] = {}
         self._task_timeout = DEFAULT_TASK_TIMEOUT_SECONDS
         self._cancel_event = threading.Event()
         # 竞标与置 busy 是一个临界区：否则两个线程会同时把同一个 Agent 授标（TOCTOU）。
@@ -112,29 +123,42 @@ class Orchestrator:
         produced: list[Artifact] = []
         relaxed: set[str] = set()      # 无人竞标只放宽重发一次（§3.3）；不写 Task 字段
         feedback_by_task: dict[str, QualityResult] = {}  # 仅本轮门控失败的最近反馈
+        conflict_retries: dict[str, int] = {}
+        resolution_failed = False
         with self._lock:
             self._stalled = False
             self._dispatched = False
             self._busy_since.clear()
             self._inflight.clear()
             self._timed_out.clear()
+            self._serialized_inputs.clear()
         self._cancel_event.clear()
 
         pool = ThreadPoolExecutor(max_workers=self.max_concurrent)
         pending: dict[Future, Task] = {}
         submitted_at: dict[Future, float] = {}
         try:
-            while not self._all_terminal(dag):
+            while True:
                 if self._cancel_event.is_set():
                     logger.warning('收到 cancel()，主循环退出')
                     break
 
                 with self._lock:
+                    try:
+                        self._resolve_ordered_conflicts(dag, conflict_retries)
+                    except Exception:
+                        logger.exception('冲突无法安全消解，终止本轮')
+                        resolution_failed = True
+                        self._cancel_event.set()
+                        break
+                    if dag.all_terminal():
+                        break
                     self._dispatched = False
                     ready = [t for t in dag.ready_tasks() if t.task_id not in self._inflight]
 
                 if not ready and not pending:
-                    logger.warning('没有可执行的任务，但图未完成 —— 检查是否卡死')
+                    with self._lock:
+                        self._terminate_deadlock(dag)
                     break
 
                 for task in ready:
@@ -201,9 +225,11 @@ class Orchestrator:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-        success = not self._stalled and all(
+        success = not resolution_failed and not self._stalled and all(
             t.status in (TaskStatus.DONE, TaskStatus.REPLANNED) for t in dag.tasks.values()
         )
+        if self.conflict_resolver is not None:
+            produced = [art for art in produced if self.store.get_artifact(art.artifact_id) is not None]
         return RunResult(
             goal=goal,
             success=success,
@@ -231,13 +257,15 @@ class Orchestrator:
                 return
             if isinstance(outcome, Artifact):
                 try:
-                    self._archive(dag, task, outcome)
+                    if not self._archive(dag, task, outcome):
+                        return
                 except Exception:  # noqa: BLE001 - 归档失败只阻断本任务及其下游
                     logger.exception('任务 %s 的成果物归档失败', task.task_id)
                     dag.update_status(task.task_id, TaskStatus.FAILED)
                     return
                 task.output_artifact_id = outcome.artifact_id
                 dag.update_status(task.task_id, TaskStatus.DONE)
+                self._serialized_inputs.pop(task.task_id, None)
                 produced.append(outcome)
                 logger.info('任务 %s 完成，已归档 %s', task.task_id, outcome.artifact_id)
                 return
@@ -251,6 +279,167 @@ class Orchestrator:
             except (ValueError, TypeError, AttributeError) as exc:
                 logger.error('任务 %s 的替代方案无效：%s', task.task_id, exc)
                 dag.update_status(task.task_id, TaskStatus.FAILED)
+
+    def _resolve_ordered_conflicts(self, dag: TaskDAG, retries: dict[str, int]) -> None:
+        """在下一次派发前消解有明确执行顺序的冲突。"""
+        if self.conflict_resolver is None:
+            return
+        while True:
+            conflict = next(
+                (item for item in self.conflict_resolver.detect(dag, self.store)
+                 if item.conflict_type in _ORDERED_RETRY),
+                None,
+            )
+            if conflict is None:
+                return
+            self._rerun_after_conflict(dag, conflict, retries)
+
+    def _rerun_after_conflict(
+        self, dag: TaskDAG, conflict: Conflict, retries: dict[str, int],
+    ) -> None:
+        resolution = self.conflict_resolver.resolve(conflict, dag)
+        strategy = _ORDERED_RETRY[conflict.conflict_type]
+        if (resolution.conflict_id != conflict.conflict_id or resolution.strategy != strategy
+                or len(resolution.retry_task_ids) != 1 or resolution.terminate_task_ids):
+            raise ValueError('按序重跑的消解方案无效')
+        (task_id,) = resolution.retry_task_ids
+        if len(conflict.task_ids) != 2 or task_id not in conflict.task_ids:
+            raise ValueError('重跑任务不属于当前冲突')
+        if strategy == 'define_first' and task_id != conflict.task_ids[1]:
+            raise ValueError('接口冲突必须重跑调用方')
+        task = dag.tasks[task_id]
+        if task.status is not TaskStatus.DONE or not task.output_artifact_id:
+            raise ValueError('串行重跑的任务没有已验收产物')
+        previous_output = self.store.get_artifact(task.output_artifact_id)
+        if (previous_output is None
+                or previous_output.artifact_id != task.output_artifact_id
+                or previous_output.task_id != task_id
+                or previous_output.artifact_id not in conflict.artifact_ids
+                or set(resolution.discard_artifact_ids) - {previous_output.artifact_id}
+                or retries.get(task_id, 0) >= task.max_retries):
+            raise ValueError('旧产物不可退役，或已耗尽重跑额度')
+
+        peer = next(item for item in conflict.task_ids if item != task_id)
+        if any(edge.task_id != task_id or edge.depends_on != peer for edge in resolution.dependency_edges):
+            raise ValueError('消解方案包含无关的依赖边')
+        # 即使已有间接顺序，重跑契约也需要直接读取对方的成果物。
+        prerequisites = list(dict.fromkeys([*task.depends_on, peer]))
+        description = task.description
+        if strategy == 'define_first':
+            description += f'\n请按输入产物的定义修正调用。冲突证据：{conflict.description}'
+        replacement = Task(
+            description=description, task_type=task.task_type, depends_on=prerequisites,
+            input_artifacts=task.input_artifacts.copy(), max_retries=task.max_retries,
+            depth=task.depth,
+        )
+        if replacement.task_id in dag.tasks:
+            raise ValueError('串行重跑的任务 ID 已存在')
+
+        old_artifact_id = previous_output.artifact_id
+        rewired: dict[str, tuple[list[str], list[str]]] = {}
+        for child in dag.tasks.values():
+            if task_id not in child.depends_on and old_artifact_id not in child.input_artifacts:
+                continue
+            if child.status is not TaskStatus.PENDING or child.task_id in self._inflight:
+                raise ValueError(f'下游任务 {child.task_id} 已开始，无法安全改接')
+            deps = [replacement.task_id if dep == task_id else dep for dep in child.depends_on]
+            inputs = [aid for aid in child.input_artifacts if aid != old_artifact_id]
+            rewired[child.task_id] = (list(dict.fromkeys([*deps, replacement.task_id])), inputs)
+
+        edges = {key: item.depends_on for key, item in dag.tasks.items()}
+        edges[replacement.task_id] = replacement.depends_on
+        edges.update({key: deps for key, (deps, _) in rewired.items()})
+        depths = {key: item.depth for key, item in dag.tasks.items()}
+        depths[replacement.task_id] = replacement.depth
+        depths = self._updated_depths(edges, depths, {replacement.task_id, *rewired})
+
+        if not self.store.retire_artifact(old_artifact_id):
+            raise ValueError(f'无法退役成果物 {old_artifact_id}')
+        dag.add(replacement)
+        for key, (deps, inputs) in rewired.items():
+            dag.tasks[key].depends_on = deps
+            dag.tasks[key].input_artifacts = inputs
+        for key, depth in depths.items():
+            dag.tasks[key].depth = depth
+        retries[replacement.task_id] = retries.pop(task_id, 0) + 1
+        peer_output = dag.tasks[peer].output_artifact_id
+        if strategy == 'serialize' and peer_output is not None and peer_output in conflict.artifact_ids:
+            self._serialized_inputs[replacement.task_id] = {peer_output}
+        logger.info('冲突 %s 应用 %s，任务 %s 重跑为 %s',
+                    conflict.conflict_id, strategy, task_id, replacement.task_id)
+
+    def _rollback_dependency(self, dag: TaskDAG, task: Task) -> bool:
+        """回收 worker 后拒绝候选产物，仅在已有前置任务仍可完成时回到等待。"""
+        if self.conflict_resolver is None or task.retry_count + 1 >= task.max_retries:
+            return False
+        waiting = set()
+        for dep in task.depends_on:
+            parent = dag.tasks.get(dep)
+            if parent is None or parent.status in TERMINAL_STATUSES - {TaskStatus.DONE}:
+                return False
+            if parent.status is not TaskStatus.DONE:
+                waiting.add(parent.task_id)
+        if not waiting:
+            return False
+        violation = next(
+            (item for item in self.conflict_resolver.detect(dag, self.store)
+             if item.conflict_type is ConflictType.DEPENDENCY_VIOLATION
+             and item.task_ids[:1] == [task.task_id]),
+            None,
+        )
+        if violation is None:
+            return False
+        resolution = self.conflict_resolver.resolve(violation, dag)
+        if (resolution.conflict_id != violation.conflict_id or resolution.strategy != 'rollback_wait'
+                or resolution.retry_task_ids != [task.task_id] or resolution.dependency_edges
+                or resolution.terminate_task_ids):
+            raise ValueError('依赖违规消解方案无效')
+        for aid in resolution.discard_artifact_ids:
+            artifact = self.store.get_artifact(aid)
+            if aid != task.output_artifact_id or artifact is None or artifact.task_id != task.task_id:
+                raise ValueError('回滚只能退役违规任务自己的当前产物')
+        retired = {item.artifact_id: item.task_id for item in self.store.retired_artifacts()}
+        obsolete = {aid for aid, producer in retired.items() if producer in waiting}
+        obsolete.update(item.artifact_id for item in self.store.all_artifacts() if item.task_id in waiting)
+        for aid in set(resolution.discard_artifact_ids):
+            if not self.store.retire_artifact(aid):
+                raise ValueError(f'无法退役违规产物 {aid}')
+        task.input_artifacts = [aid for aid in task.input_artifacts if aid not in obsolete]
+        if resolution.discard_artifact_ids:
+            task.output_artifact_id = None
+        task.retry_count += 1
+        dag.update_status(task.task_id, TaskStatus.PENDING)
+        logger.warning('任务 %s 回滚等待前置任务 %s', task.task_id, sorted(waiting))
+        return True
+
+    def _terminate_deadlock(self, dag: TaskDAG) -> None:
+        """无就绪和在途任务时诊断依赖环，按现有状态表终止本轮。"""
+        if self.conflict_resolver is not None:
+            try:
+                conflict = next(
+                    (item for item in self.conflict_resolver.detect(dag, self.store)
+                     if item.conflict_type is ConflictType.DEADLOCK),
+                    None,
+                )
+                if conflict is not None:
+                    resolution = self.conflict_resolver.resolve(conflict, dag)
+                    if (resolution.conflict_id != conflict.conflict_id or resolution.strategy != 'terminate'
+                            or len(resolution.terminate_task_ids) != 1 or resolution.retry_task_ids
+                            or resolution.dependency_edges or resolution.discard_artifact_ids):
+                        raise ValueError('死锁消解方案无效')
+                    (victim_id,) = resolution.terminate_task_ids
+                    if victim_id not in conflict.task_ids:
+                        raise ValueError('终止目标不在死锁环内')
+                    victim = dag.tasks[victim_id]
+                    if TaskStatus.FAILED in ALLOWED_TRANSITIONS[victim.status]:
+                        dag.update_status(victim_id, TaskStatus.FAILED)
+                    logger.error('死锁无法继续调度，选定终止任务 %s，当前状态 %s。%s',
+                                 victim_id, victim.status.value, conflict.description)
+                    return
+            except Exception:
+                logger.exception('死锁消解方案无法应用')
+                return
+        logger.warning('没有可执行的任务，但图未完成 —— 检查是否卡死')
 
     @staticmethod
     def _apply_replan(
@@ -316,6 +505,19 @@ class Orchestrator:
             dag.tasks[key].depth = depth
         logger.info('任务 %s 已替换，叶子=%s，改接后继=%s', task.task_id, leaves, list(rewired))
 
+    @staticmethod
+    def _updated_depths(
+        edges: dict[str, list[str]], depths: dict[str, int], affected: set[str],
+    ) -> dict[str, int]:
+        for key in TopologicalSorter(edges).static_order():
+            if key not in depths:
+                raise ValueError(f'消解方案引用不存在的任务 {key}')
+            if key in affected or any(dep in affected for dep in edges[key]):
+                parent_depth = max((depths[dep] for dep in edges[key]), default=-1)
+                depths[key] = max(depths[key], parent_depth + 1)
+                affected.add(key)
+        return {key: depths[key] for key in affected}
+
     def _read_inputs(self, dag: TaskDAG, task: Task) -> list[Artifact]:
         '''保留显式输入顺序，再按前置任务顺序追加。调用方持有调度锁。'''
         sources: dict[str, str | None] = dict.fromkeys(task.input_artifacts)
@@ -342,13 +544,18 @@ class Orchestrator:
             inputs.append(artifact)
         return inputs
 
-    def _archive(self, dag: TaskDAG, task: Task, artifact: Artifact) -> None:
+    def _archive(self, dag: TaskDAG, task: Task, artifact: Artifact) -> bool:
         '''在主循环放行下游前复核来源，写入有效产物，补全反向消费记录。'''
         if not artifact.provenance or artifact.task_id != task.task_id or not artifact.artifact_id:
             raise ValueError('成果物缺少 ID 或来源信息不匹配')
         if self.store.get_artifact(artifact.artifact_id) is not None:
             raise ValueError(f'成果物 ID 已存在：{artifact.artifact_id}')
-        parents = self._read_inputs(dag, task)
+        try:
+            parents = self._read_inputs(dag, task)
+        except (KeyError, ValueError):
+            if self._rollback_dependency(dag, task):
+                return False
+            raise
         try:
             saved_id = self.store.save_artifact(artifact)
             if saved_id != artifact.artifact_id or self.store.get_artifact(saved_id) is None:
@@ -362,12 +569,9 @@ class Orchestrator:
         for parent in parents:
             if parent.provenance is not None:
                 parent.provenance.consumed_by.append(artifact.provenance.produced_by)
+        return True
 
     # ──────────────────────────────────────────
-    def _all_terminal(self, dag: TaskDAG) -> bool:
-        with self._lock:
-            return dag.all_terminal()
-
     def _set_status(self, dag: TaskDAG, task_id: str, status: TaskStatus) -> None:
         '''状态转移统一走锁：并发后多个线程会同时改同一张图。
 

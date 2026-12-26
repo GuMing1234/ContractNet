@@ -23,6 +23,7 @@ from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.artifact_files import ARTIFACT_EXTENSIONS
 from contractnet.core.auctioneer import Auctioneer
+from contractnet.core.conflict import ConflictResolver
 from contractnet.core.orchestrator import Orchestrator
 from contractnet.core.planner import Planner
 from contractnet.core.quality_gate import QualityGate
@@ -104,6 +105,7 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
             logger.warning('LLM 配置不完整，回退假实现')
 
     orch = Orchestrator(
+        conflict_resolver=ConflictResolver(),
         planner=Planner(llm=planner_llm),
         auctioneer=_build_auctioneer(use_llm),
         quality_gate=QualityGate(judge=judge_llm),
