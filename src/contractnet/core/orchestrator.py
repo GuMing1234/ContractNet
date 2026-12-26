@@ -12,14 +12,19 @@ import logging
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
-from graphlib import TopologicalSorter
+from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 
 from contractnet.core.artifact_files import materialize_inputs
 from contractnet.core.auctioneer import RELAX_FACTOR
+from contractnet.core.quality_gate import QualityGate
 from contractnet.core.types import (
     Artifact,
+    Conflict,
+    ConflictType,
     Contract,
     ContractConstraints,
+    LayerResult,
     NoBidReason,
     Provenance,
     QualityResult,
@@ -40,8 +45,16 @@ DEFAULT_TASK_TIMEOUT_SECONDS = 180
 DEFAULT_TASK_STEPS = 15          # 与 Contract.deadline_steps 的默认值一致
 MAX_REPLAN_DEPTH = 3             # §5.1：达到该深度的任务不再拆分
 
-# worker 只提出替代方案，主循环回收时才修改拓扑，超时后的迟到结果不会改图。
-_TaskResult = Artifact | tuple[TaskDAG, list[str]] | None
+@dataclass(frozen=True)
+class _ImpactCandidate:
+    artifact: Artifact
+    contract: Contract
+    baseline_ids: frozenset[str]
+    review: QualityResult
+
+
+# 主循环持锁提交归档和拓扑变更，超时后的迟到结果不会改图。
+_TaskResult = Artifact | _ImpactCandidate | tuple[TaskDAG, list[str]] | None
 
 # 无人应标时的退避（§4.2）：本轮一个都没派发就睡一下。
 # 没有它，PENDING 任务会在下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
@@ -76,6 +89,7 @@ class Orchestrator:
         self._lock = threading.Lock()
         self._inflight: set[str] = set()  # 已 submit 未回收的 task_id，防止同一任务被重复派发
         self._timed_out: set[str] = set() # 已判定超时的 task_id，其后续状态写入一律忽略
+        self._serialized_inputs: dict[str, set[str]] = {}
         self._task_timeout = DEFAULT_TASK_TIMEOUT_SECONDS
         self._cancel_event = threading.Event()
         # 竞标与置 busy 是一个临界区：否则两个线程会同时把同一个 Agent 授标（TOCTOU）。
@@ -118,6 +132,7 @@ class Orchestrator:
             self._busy_since.clear()
             self._inflight.clear()
             self._timed_out.clear()
+            self._serialized_inputs.clear()
         self._cancel_event.clear()
 
         pool = ThreadPoolExecutor(max_workers=self.max_concurrent)
@@ -159,7 +174,7 @@ class Orchestrator:
                             logger.exception('任务 %s 的线程异常退出', task.task_id)
                             self._fail_quietly(dag, task.task_id)
                             continue
-                        self._collect_result(dag, task, outcome, produced)
+                        self._collect_result(dag, task, outcome, produced, feedback_by_task)
                     self._sweep_timeouts(dag, pending, submitted_at)
 
                 with self._lock:
@@ -197,7 +212,7 @@ class Orchestrator:
                     logger.exception('任务 %s 的线程异常退出', task.task_id)
                     self._fail_quietly(dag, task.task_id)
                     continue
-                self._collect_result(dag, task, outcome, produced)
+                self._collect_result(dag, task, outcome, produced, feedback_by_task)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -220,6 +235,7 @@ class Orchestrator:
 
     def _collect_result(
         self, dag: TaskDAG, task: Task, outcome: _TaskResult, produced: list[Artifact],
+        feedback_by_task: dict[str, QualityResult] | None = None,
     ) -> None:
         if outcome is None:
             return
@@ -229,6 +245,18 @@ class Orchestrator:
             if self._cancel_event.is_set() or task.task_id in self._timed_out:
                 dag.update_status(task.task_id, TaskStatus.FAILED)
                 return
+            if isinstance(outcome, _ImpactCandidate):
+                try:
+                    conflicts = self._check_before_archive(task, outcome)
+                    if conflicts:
+                        self._reject_impact(dag, task, outcome, conflicts, feedback_by_task)
+                        return
+                except Exception:
+                    logger.exception('任务 %s 的归档前影响复核失败', task.task_id)
+                    dag.update_status(task.task_id, TaskStatus.FAILED)
+                    return
+                outcome = outcome.artifact
+
             if isinstance(outcome, Artifact):
                 try:
                     self._archive(dag, task, outcome)
@@ -238,6 +266,7 @@ class Orchestrator:
                     return
                 task.output_artifact_id = outcome.artifact_id
                 dag.update_status(task.task_id, TaskStatus.DONE)
+                self._serialized_inputs.pop(task.task_id, None)
                 produced.append(outcome)
                 logger.info('任务 %s 完成，已归档 %s', task.task_id, outcome.artifact_id)
                 return
@@ -315,6 +344,19 @@ class Orchestrator:
         for key, depth in depths.items():
             dag.tasks[key].depth = depth
         logger.info('任务 %s 已替换，叶子=%s，改接后继=%s', task.task_id, leaves, list(rewired))
+
+    @staticmethod
+    def _updated_depths(
+        edges: dict[str, list[str]], depths: dict[str, int], affected: set[str],
+    ) -> dict[str, int]:
+        for key in TopologicalSorter(edges).static_order():
+            if key not in depths:
+                raise ValueError(f'消解方案引用不存在的任务 {key}')
+            if key in affected or any(dep in affected for dep in edges[key]):
+                parent_depth = max((depths[dep] for dep in edges[key]), default=-1)
+                depths[key] = max(depths[key], parent_depth + 1)
+                affected.add(key)
+        return {key: depths[key] for key in affected}
 
     def _read_inputs(self, dag: TaskDAG, task: Task) -> list[Artifact]:
         '''保留显式输入顺序，再按前置任务顺序追加。调用方持有调度锁。'''
@@ -487,20 +529,30 @@ class Orchestrator:
             agent.set_busy(False)
 
         self._set_status(dag, task.task_id, TaskStatus.REVIEWING)
+        checks_impact = (
+            isinstance(self.quality_gate, QualityGate) and self.quality_gate.store is self.store
+        )
         try:
+            baseline_ids = (
+                frozenset(item.artifact_id for item in self.store.all_artifacts())
+                if checks_impact else frozenset()
+            )
             result = self.quality_gate.review(artifact, contract)
         except Exception:                  # noqa: BLE001 - §4.6：门控异常同样只影响本任务
             logger.exception('任务 %s 门控异常，置 FAILED', task.task_id)
             self._set_status(dag, task.task_id, TaskStatus.FAILED)
             return None
 
-        if result.passed:
+        if result.passed or (checks_impact and result.layer == 'impact' and result.conflicts):
             provenance = Provenance(
                 produced_by=contract.contract_id,
                 agent_id=agent.agent_id,
                 parent_artifact_ids=task.input_artifacts,
             )
-            return artifact.model_copy(update={'quality': result.score, 'provenance': provenance})
+            candidate = artifact.model_copy(update={'quality': result.score, 'provenance': provenance})
+            if checks_impact:
+                return _ImpactCandidate(candidate, contract, baseline_ids, result)
+            return candidate
 
         # 不通过 → 重试，额度耗尽则重规划
         with self._lock:
@@ -532,6 +584,82 @@ class Orchestrator:
         return replacement, leaves
 
     # ──────────────────────────────────────────
+    def _check_before_archive(
+        self, task: Task, candidate: _ImpactCandidate,
+    ) -> list[Conflict]:
+        """主循环持锁复核新入库的产物。这里只运行确定性影响检查。"""
+        committed = {item.artifact_id: item for item in self.store.all_artifacts()}
+        new_artifacts = [item for key, item in committed.items() if key not in candidate.baseline_ids]
+        conflicts = list(candidate.review.conflicts)
+        if new_artifacts:
+            _, found = self.quality_gate._check_impact(
+                candidate.artifact, candidate.contract, new_artifacts,
+            )
+            conflicts.extend(found)
+
+        blockers = {}
+        consumed = set(candidate.contract.input_artifacts)
+        authorized = self._serialized_inputs.get(task.task_id, set())
+        for conflict in conflicts:
+            peers = set(conflict.artifact_ids) - {candidate.artifact.artifact_id}
+            if peers and not peers <= committed.keys():
+                continue
+            # 只有消解方案明确放行且本次实际读取的产物，才允许串行写同一路径。
+            if conflict.conflict_type is ConflictType.FILE_WRITE and peers and all(
+                key in consumed and key in authorized and committed[key].task_id in task.depends_on
+                for key in peers
+            ):
+                continue
+            key = (conflict.conflict_type, tuple(sorted(peers)), conflict.description)
+            blockers.setdefault(key, conflict)
+        return list(blockers.values())
+
+    def _reject_impact(
+        self, dag: TaskDAG, task: Task, candidate: _ImpactCandidate, conflicts: list[Conflict],
+        feedback_by_task: dict[str, QualityResult] | None,
+    ) -> None:
+        task.retry_count += 1
+        logger.warning('任务 %s 归档前影响校验拒绝：%s',
+                       task.task_id, '；'.join(item.description for item in conflicts))
+        if feedback_by_task is None or task.retry_count >= task.max_retries or self._cancel_event.is_set():
+            dag.update_status(task.task_id, TaskStatus.FAILED)
+            return
+
+        prerequisites = task.depends_on.copy()
+        serialized_inputs: set[str] = set()
+        for conflict in conflicts:
+            if conflict.conflict_type is not ConflictType.FILE_WRITE:
+                continue
+            for key in conflict.task_ids:
+                producer = dag.tasks.get(key)
+                if (producer is not None and producer.status is TaskStatus.DONE
+                        and producer.output_artifact_id is not None
+                        and producer.output_artifact_id in conflict.artifact_ids
+                        and key not in prerequisites):
+                    prerequisites.append(key)
+                    serialized_inputs.add(producer.output_artifact_id)
+        if prerequisites != task.depends_on:
+            edges = {key: item.depends_on for key, item in dag.tasks.items()}
+            edges[task.task_id] = prerequisites
+            try:
+                depths = self._updated_depths(edges, {k: t.depth for k, t in dag.tasks.items()}, {task.task_id})
+            except (CycleError, ValueError):
+                logger.warning('任务 %s 无法建立串行依赖，保留原图并按冲突反馈重试', task.task_id)
+            else:
+                task.depends_on = prerequisites
+                self._serialized_inputs.setdefault(task.task_id, set()).update(serialized_inputs)
+                for key, depth in depths.items():
+                    dag.tasks[key].depth = depth
+
+        message = '\n'.join(item.description for item in conflicts)
+        details = [item for item in candidate.review.details if item.layer != 'impact']
+        details.append(LayerResult(layer='impact', passed=False, message=message))
+        feedback_by_task[task.task_id] = QualityResult(
+            passed=False, layer='impact', score=candidate.review.score,
+            feedback=message, details=details, conflicts=conflicts,
+        )
+        dag.update_status(task.task_id, TaskStatus.PENDING)
+
     @staticmethod
     def _make_contract(
         task: Task, relax: bool, retry_feedback: QualityResult | None = None,

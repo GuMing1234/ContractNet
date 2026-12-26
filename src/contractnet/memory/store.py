@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from threading import Lock
+
 from contractnet.core.types import Artifact, Event
 
 
@@ -18,40 +20,46 @@ class StateStore:
         self._artifacts: dict[str, Artifact] = {}
         self._events: list[Event] = []
         self._retired: set[str] = set()
+        self._artifact_lock = Lock()
 
     def save_artifact(self, artifact: Artifact) -> str:
-        self._retired.discard(artifact.artifact_id)
-        self._artifacts[artifact.artifact_id] = artifact
+        with self._artifact_lock:
+            self._retired.discard(artifact.artifact_id)
+            self._artifacts[artifact.artifact_id] = artifact
         return artifact.artifact_id
 
 
     def get_artifact(self, artifact_id: str) -> Artifact | None:
-        if artifact_id in self._retired:
-            return None
-        return self._artifacts.get(artifact_id)
+        with self._artifact_lock:
+            if artifact_id in self._retired:
+                return None
+            return self._artifacts.get(artifact_id)
 
 
     def all_artifacts(self) -> list[Artifact]:
-        return [
-            artifact
-            for artifact_id, artifact in self._artifacts.items()
-            if artifact_id not in self._retired
-        ]
+        with self._artifact_lock:
+            return [
+                artifact
+                for artifact_id, artifact in self._artifacts.items()
+                if artifact_id not in self._retired
+            ]
 
     def retire_artifact(self, artifact_id: str) -> bool:
         '''退役成果物：不再出现在有效读取中，原记录保留供审计。'''
-        if artifact_id not in self._artifacts or artifact_id in self._retired:
-            return False
-        self._retired.add(artifact_id)
-        return True
+        with self._artifact_lock:
+            if artifact_id not in self._artifacts or artifact_id in self._retired:
+                return False
+            self._retired.add(artifact_id)
+            return True
 
     def retired_artifacts(self) -> list[Artifact]:
         '''已退役成果物（证据/审计用，不参与有效读取）。'''
-        return [
-            artifact
-            for artifact_id, artifact in self._artifacts.items()
-            if artifact_id in self._retired
-        ]
+        with self._artifact_lock:
+            return [
+                artifact
+                for artifact_id, artifact in self._artifacts.items()
+                if artifact_id in self._retired
+            ]
 
     def log_event(self, event: Event) -> None:
         '''记录事件（用于回放）。'''
