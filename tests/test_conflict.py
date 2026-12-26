@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contractnet.core.conflict import ConflictResolver
+from contractnet.core.conflict import ConflictResolver, detect_impact
 from contractnet.core.types import (
     Artifact,
     ConflictType,
@@ -370,3 +370,135 @@ def test_interface_compatible_call_passes():
         c for c in ConflictResolver().detect(dag, store)
         if c.conflict_type == ConflictType.INTERFACE_MISMATCH
     ]
+
+class StubJudge:
+    def __init__(self, reply='{"contradiction": true, "reason": "结论相反"}'):
+        self.reply = reply
+        self.calls = 0
+
+    def chat(self, messages):
+        self.calls += 1
+        return self.reply
+
+
+def test_semantic_contradiction_compare_picks_higher_quality():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b')
+    dag = make_dag(a, b)
+    store = StateStore()
+    art_a = make_artifact('task_a', 'art_a')
+    art_a.artifact_type = 'report'
+    art_a.content = '结论：延迟主要来自磁盘'
+    art_a.quality = 0.9
+    art_b = make_artifact('task_b', 'art_b')
+    art_b.artifact_type = 'report'
+    art_b.content = '结论：延迟主要来自网络'
+    art_b.quality = 0.4
+    store.save_artifact(art_a)
+    store.save_artifact(art_b)
+    judge = StubJudge()
+    resolver = ConflictResolver(judge=judge, sample_rate=1.0)
+    sem = [
+        c for c in resolver.detect(dag, store)
+        if c.conflict_type == ConflictType.SEMANTIC_CONTRADICTION
+    ]
+    assert len(sem) == 1 and judge.calls == 1
+    assert sem[0].artifact_ids == ['art_a', 'art_b']
+    assert resolver.last_coverage == {'pairs': 1, 'sampled': 1, 'unvalidated': 0}
+    res = resolver.resolve(sem[0], dag)
+    assert res.strategy == 'compare'
+    assert res.preferred_artifact_id == 'art_a'
+    assert res.discard_artifact_ids == ['art_b']
+
+def test_semantic_compare_unresolved_without_valid_scores():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b')
+    dag = make_dag(a, b)
+    store = StateStore()
+    art_a = make_artifact('task_a', 'art_a')
+    art_a.artifact_type = 'report'
+    art_a.content = '结论 A'
+    art_b = make_artifact('task_b', 'art_b')
+    art_b.artifact_type = 'report'
+    art_b.content = '结论 B'
+    store.save_artifact(art_a)
+    store.save_artifact(art_b)
+    resolver = ConflictResolver(judge=StubJudge(), sample_rate=1.0)
+    conflict = next(
+        c for c in resolver.detect(dag, store)
+        if c.conflict_type == ConflictType.SEMANTIC_CONTRADICTION
+    )
+    res = resolver.resolve(conflict, dag)
+    assert res.strategy == 'compare'
+    assert res.preferred_artifact_id is None
+    assert res.discard_artifact_ids == []
+
+def test_semantic_without_judge_skips_and_records_unvalidated():
+    a = Task(task_id='task_a', description='A', status=TaskStatus.DONE,
+             output_artifact_id='art_a')
+    b = Task(task_id='task_b', description='B', status=TaskStatus.DONE,
+             output_artifact_id='art_b')
+    dag = make_dag(a, b)
+    store = StateStore()
+    for task_id, aid in [('task_a', 'art_a'), ('task_b', 'art_b')]:
+        art = make_artifact(task_id, aid)
+        art.artifact_type = 'report'
+        art.content = f'结论 {aid}'
+        store.save_artifact(art)
+    resolver = ConflictResolver(sample_rate=1.0)
+    conflicts = resolver.detect(dag, store)
+    assert not [
+        c for c in conflicts
+        if c.conflict_type == ConflictType.SEMANTIC_CONTRADICTION
+    ]
+    assert resolver.last_coverage == {'pairs': 1, 'sampled': 1, 'unvalidated': 1}
+
+def test_semantic_sampling_records_coverage():
+    tasks = [
+        Task(task_id=f'task_{i}', description=str(i), status=TaskStatus.DONE,
+             output_artifact_id=f'art_{i}')
+        for i in range(3)
+    ]
+    dag = make_dag(*tasks)
+    store = StateStore()
+    for i in range(3):
+        art = make_artifact(f'task_{i}', f'art_{i}')
+        art.artifact_type = 'report'
+        art.content = f'结论 {i}'
+        store.save_artifact(art)
+    judge = StubJudge('{"contradiction": false, "reason": ""}')
+    resolver = ConflictResolver(judge=judge, sample_rate=0.2)
+    resolver.detect(dag, store)
+    assert resolver.last_coverage == {'pairs': 3, 'sampled': 1, 'unvalidated': 0}
+    assert judge.calls == 1
+
+def test_detect_impact_file_and_interface_deterministic():
+    committed = make_artifact('task_a', 'art_a', 'src/app.py')
+    committed.content = 'def f(x, y):\n    return x + y\n'
+    candidate = make_artifact('task_b', 'art_b', 'src/./app.py')
+    candidate.content = 'result = f(1)\n'
+    conflicts = detect_impact(candidate, [committed])
+    kinds = {c.conflict_type for c in conflicts}
+    assert ConflictType.FILE_WRITE in kinds
+    assert ConflictType.INTERFACE_MISMATCH in kinds
+
+def test_detect_impact_semantic_and_fail_closed():
+    committed = make_artifact('task_a', 'art_a')
+    committed.artifact_type = 'report'
+    committed.content = '结论 A'
+    candidate = make_artifact('task_b', 'art_b')
+    candidate.artifact_type = 'report'
+    candidate.content = '结论 B'
+    out = detect_impact(
+        candidate, [committed],
+        judge=StubJudge('{"contradiction": true, "reason": "冲突"}'),
+    )
+    assert [c.conflict_type for c in out] == [ConflictType.SEMANTIC_CONTRADICTION]
+    assert detect_impact(candidate, [committed]) == []
+    bad = detect_impact(candidate, [committed], judge=StubJudge('not-json'))
+    assert len(bad) == 1
+    assert bad[0].conflict_type == ConflictType.SEMANTIC_CONTRADICTION
