@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 SEMANTIC_SAMPLE_RATE = 0.2
 
+# detect_impact 产出的语义冲突证据：conflict_id -> (按 artifact_ids 顺序的产物, 是否裁判异常)
+_IMPACT_EVIDENCE: dict[str, tuple[list[Artifact], bool]] = {}
+
 
 def _norm_path(path: str | None) -> str | None:
     '''规范化逻辑相对路径；空值、绝对路径、越界路径不作为冲突证据。'''
@@ -172,8 +175,13 @@ def _call_mismatch(call: ast.Call, sig: dict) -> str | None:
     return None
 
 
-def _judge_contradiction(producer: Artifact, consumer: Artifact, judge) -> str | None:
-    '''调用独立裁判判断两条结论是否矛盾；异常/坏回包按 fail-closed 返回原因。'''
+def _judge_contradiction(
+    producer: Artifact, consumer: Artifact, judge
+) -> tuple[bool, str, bool]:
+    '''调用独立裁判判断两条结论是否矛盾。
+
+    返回 (是否需要生成冲突, 原因, 是否裁判异常 fail-closed)。
+    '''
     evidence = json.dumps({
         'artifact_a': {'artifact_id': producer.artifact_id, 'content': producer.content},
         'artifact_b': {'artifact_id': consumer.artifact_id, 'content': consumer.content},
@@ -191,19 +199,19 @@ def _judge_contradiction(producer: Artifact, consumer: Artifact, judge) -> str |
     try:
         response = judge.chat(messages)
     except Exception as exc:  # noqa: BLE001 - 裁判异常按 fail-closed 处理
-        return f'裁判调用失败（{type(exc).__name__}，fail-closed）'
+        return True, f'裁判调用失败（{type(exc).__name__}，fail-closed）', True
     if isinstance(response, LLMResponse):
         if response.finish_reason in {'length', 'content_filter'}:
-            return '裁判回包被截断或过滤（fail-closed）'
+            return True, '裁判回包被截断或过滤（fail-closed）', True
         if response.tool_calls:
-            return '裁判回包含工具调用（fail-closed）'
+            return True, '裁判回包含工具调用（fail-closed）', True
         raw = response.content
     elif isinstance(response, str):
         raw = response
     else:
         raw = getattr(response, 'content', None)
     if not isinstance(raw, str):
-        return '裁判回包格式异常（fail-closed）'
+        return True, '裁判回包格式异常（fail-closed）', True
     text = raw.strip()
     fenced = re.fullmatch(
         r'```(?:json)?[ \t]*\r?\n(.*?)\r?\n```', text, re.I | re.S
@@ -213,17 +221,17 @@ def _judge_contradiction(producer: Artifact, consumer: Artifact, judge) -> str |
     try:
         verdict = json.loads(text)
     except (TypeError, ValueError):
-        return '裁判回包解析失败（fail-closed）'
+        return True, '裁判回包解析失败（fail-closed）', True
     if not isinstance(verdict, dict) or not isinstance(
         verdict.get('contradiction'), bool
     ):
-        return '裁判回包缺少 contradiction 布尔字段（fail-closed）'
+        return True, '裁判回包缺少 contradiction 布尔字段（fail-closed）', True
     reason = verdict.get('reason')
     if reason is not None and not isinstance(reason, str):
-        return '裁判回包 reason 非字符串（fail-closed）'
+        return True, '裁判回包 reason 非字符串（fail-closed）', True
     if verdict['contradiction']:
-        return reason or '裁判判定语义矛盾'
-    return None
+        return True, reason or '裁判判定语义矛盾', False
+    return False, '', False
 
 
 def _comparable(a: Artifact, b: Artifact) -> bool:
@@ -261,6 +269,7 @@ class ConflictResolver:
         self.sample_rate = sample_rate
         self.last_coverage: dict[str, int] = {}
         self._semantic_arts: dict[str, list[Artifact]] = {}
+        self._semantic_failed: set[str] = set()
 
     def detect(self, dag: TaskDAG, store=None) -> list[Conflict]:
         '''检测当前 DAG 与 store 有效成果物中的冲突；不修改任何状态。'''
@@ -271,6 +280,7 @@ class ConflictResolver:
                 if store.get_artifact(a.artifact_id) is not None
             ]
         self._semantic_arts = {}
+        self._semantic_failed = set()
         self.last_coverage = {'pairs': 0, 'sampled': 0, 'unvalidated': 0}
         return [
             *self._file_write(dag, arts),
@@ -324,9 +334,15 @@ class ConflictResolver:
                 terminate_task_ids=[victim] if victim else [],
             )
         if ctype is ConflictType.SEMANTIC_CONTRADICTION:
-            arts = self._semantic_arts.get(conflict.conflict_id, [])
-            if len(arts) != 2:
-                return Resolution(conflict_id=conflict.conflict_id, strategy='compare')
+            cid = conflict.conflict_id
+            arts = self._semantic_arts.get(cid)
+            failed = cid in self._semantic_failed
+            if arts is None:
+                entry = _IMPACT_EVIDENCE.get(cid)
+                if entry is not None:
+                    arts, failed = entry
+            if failed or arts is None or len(arts) != 2:
+                return Resolution(conflict_id=cid, strategy='compare')
             q1, q2 = arts[0].quality, arts[1].quality
 
             def valid_score(q) -> bool:
@@ -337,10 +353,10 @@ class ConflictResolver:
                 )
 
             if not (valid_score(q1) and valid_score(q2)) or q1 == q2:
-                return Resolution(conflict_id=conflict.conflict_id, strategy='compare')
+                return Resolution(conflict_id=cid, strategy='compare')
             winner, loser = (arts[0], arts[1]) if q1 > q2 else (arts[1], arts[0])
             return Resolution(
-                conflict_id=conflict.conflict_id,
+                conflict_id=cid,
                 strategy='compare',
                 preferred_artifact_id=winner.artifact_id,
                 discard_artifact_ids=[loser.artifact_id],
@@ -450,8 +466,8 @@ class ConflictResolver:
             return []
         out: list[Conflict] = []
         for x, y in sampled:
-            reason = _judge_contradiction(x, y, self.judge)
-            if reason is None:
+            blocking, reason, failed = _judge_contradiction(x, y, self.judge)
+            if not blocking:
                 continue
             conflict = Conflict(
                 conflict_type=ConflictType.SEMANTIC_CONTRADICTION,
@@ -460,6 +476,8 @@ class ConflictResolver:
                 description=f'语义矛盾：{x.artifact_id} 与 {y.artifact_id}（{reason}）',
             )
             self._semantic_arts[conflict.conflict_id] = [x, y]
+            if failed:
+                self._semantic_failed.add(conflict.conflict_id)
             out.append(conflict)
         return out
 
@@ -592,6 +610,8 @@ def detect_impact(
         for c in others:
             if c.artifact_type != 'code':
                 continue
+            if not _consumed(c, candidate):
+                continue          # 无明确关联的同名函数不判冲突
             c_defs = _function_defs(c.content)
             for name, call in cand_calls:
                 sig = c_defs.get(name)
@@ -632,15 +652,18 @@ def detect_impact(
     if judge is not None:
         pairs = [(candidate, c) for c in others if _comparable(candidate, c)]
         for x, y in _sample_pairs(pairs, SEMANTIC_SAMPLE_RATE):
-            reason = _judge_contradiction(x, y, judge)
-            if reason is None:
+            blocking, reason, failed = _judge_contradiction(x, y, judge)
+            if not blocking:
                 continue
-            out.append(Conflict(
+            conflict = Conflict(
                 conflict_type=ConflictType.SEMANTIC_CONTRADICTION,
                 task_ids=[y.task_id, candidate.task_id],
                 artifact_ids=[y.artifact_id, candidate.artifact_id],
                 description=(
                     f'语义矛盾：{y.artifact_id} 与 {candidate.artifact_id}（{reason}）'
                 ),
-            ))
+            )
+            # 顺序与 conflict.artifact_ids 对齐：[已入库 y, 候选 x]
+            _IMPACT_EVIDENCE[conflict.conflict_id] = ([y, x], failed)
+            out.append(conflict)
     return out

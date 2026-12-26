@@ -481,6 +481,9 @@ def test_detect_impact_file_and_interface_deterministic():
     committed.content = 'def f(x, y):\n    return x + y\n'
     candidate = make_artifact('task_b', 'art_b', 'src/./app.py')
     candidate.content = 'result = f(1)\n'
+    candidate.provenance = Provenance(
+        produced_by='ctr_b', agent_id='agent_b', parent_artifact_ids=['art_a']
+    )
     conflicts = detect_impact(candidate, [committed])
     kinds = {c.conflict_type for c in conflicts}
     assert ConflictType.FILE_WRITE in kinds
@@ -502,3 +505,59 @@ def test_detect_impact_semantic_and_fail_closed():
     bad = detect_impact(candidate, [committed], judge=StubJudge('not-json'))
     assert len(bad) == 1
     assert bad[0].conflict_type == ConflictType.SEMANTIC_CONTRADICTION
+
+def test_detect_impact_unlinked_same_name_functions_pass():
+    committed = make_artifact('task_a', 'art_a')
+    committed.content = 'def convert(value, base):\n    return value + base\n'
+    candidate = make_artifact('task_b', 'art_b')
+    candidate.content = 'answer = convert(2)\n'
+    assert not [
+        c for c in detect_impact(candidate, [committed])
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
+
+def test_detect_impact_semantic_conflict_evidence_enables_compare():
+    committed = make_artifact('task_a', 'art_a')
+    committed.artifact_type = 'report'
+    committed.content = '结论 A'
+    committed.quality = 0.4
+    candidate = make_artifact('task_b', 'art_b')
+    candidate.artifact_type = 'report'
+    candidate.content = '结论 B'
+    candidate.quality = 0.9
+    conflicts = detect_impact(
+        candidate, [committed],
+        judge=StubJudge('{"contradiction": true, "reason": "结论相反"}'),
+    )
+    assert len(conflicts) == 1
+    conflict = conflicts[0]
+    assert conflict.conflict_type == ConflictType.SEMANTIC_CONTRADICTION
+    assert conflict.artifact_ids == ['art_a', 'art_b']
+    res = ConflictResolver().resolve(conflict, TaskDAG(goal='g'))
+    assert res.strategy == 'compare'
+    assert res.preferred_artifact_id == 'art_b'
+    assert res.discard_artifact_ids == ['art_a']
+
+
+def test_detect_impact_judge_error_stays_unresolved_without_discard():
+    committed = make_artifact('task_a', 'art_a')
+    committed.artifact_type = 'report'
+    committed.content = '结论 A'
+    committed.quality = 0.9
+    candidate = make_artifact('task_b', 'art_b')
+    candidate.artifact_type = 'report'
+    candidate.content = '结论 B'
+    candidate.quality = 0.4
+
+    class BoomJudge:
+        def chat(self, messages):
+            raise RuntimeError('judge down')
+
+    conflicts = detect_impact(candidate, [committed], judge=BoomJudge())
+    assert len(conflicts) == 1
+    conflict = conflicts[0]
+    assert conflict.conflict_type == ConflictType.SEMANTIC_CONTRADICTION
+    res = ConflictResolver().resolve(conflict, TaskDAG(goal='g'))
+    assert res.strategy == 'compare'
+    assert res.preferred_artifact_id is None
+    assert res.discard_artifact_ids == []
