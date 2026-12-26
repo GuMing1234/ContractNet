@@ -104,12 +104,13 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
             planner_llm = None
             logger.warning('LLM 配置不完整，回退假实现')
 
+    store = StateStore()
     orch = Orchestrator(
         conflict_resolver=ConflictResolver(),
         planner=Planner(llm=planner_llm),
         auctioneer=_build_auctioneer(use_llm),
-        quality_gate=QualityGate(judge=judge_llm),
-        store=StateStore(),
+        quality_gate=QualityGate(judge=judge_llm, store=store),
+        store=store,
     )
     for agent_id, name, task_types, tools in _AGENT_SPECS:
         orch.register(
