@@ -12,11 +12,13 @@ import ast
 import json
 import keyword
 import logging
+import os
+import posixpath
 import re
 from abc import ABC
 from typing import TYPE_CHECKING
 
-from contractnet.core.types import Artifact, Bid, Contract, LLMResponse, ToolCall
+from contractnet.core.types import Artifact, Bid, Contract, LLMResponse, ToolCall, ToolResult
 from contractnet.tools.schema import tool_schemas
 
 if TYPE_CHECKING:
@@ -123,6 +125,58 @@ def _prepare_artifact_content(content: str) -> tuple[str, str]:
         if unwrapped is not None:
             content = unwrapped
     return content, artifact_type
+
+
+def _write_target(raw: str, root: str) -> tuple[str, str | None]:
+    '''覆盖判断用内部路径键，只有可信的逻辑相对路径才能进入成果物。'''
+    path = posixpath.normpath(raw.replace('\\', '/'))
+    # Windows 可能把目录名或文件名末尾的点和空格忽略。此类写入只让旧证据失效。
+    alias = '/'.join(p if p == '..' else p.rstrip(' .') for p in path.split('/'))
+    key = os.path.normcase(os.path.normpath(os.path.join(root, alias)))
+    if (
+        path != alias or path != path.strip() or ':' in raw
+        or path in ('.', '..') or path.startswith(('/', '../'))
+    ):
+        return key, None
+    return key, path
+
+
+def _comparison_body(text: str, artifact_type: str) -> str:
+    '''只在比较代码和数据时容忍围栏提取造成的换行差异，保留空行和缩进。'''
+    if artifact_type not in ('code', 'data'):
+        return text
+    text = text.replace('\r\n', '\n')
+    return text if text.endswith('\n\n') else text.removesuffix('\n')
+
+
+def _matching_write_path(
+    writes: list[ToolCall], content: str, artifact_type: str, sandbox: ToolSandbox | None,
+) -> str | None:
+    '''按写入顺序处理覆盖，只接受唯一匹配本次最终正文的路径。'''
+    if not writes or not content.strip():
+        return None
+
+    workspace = getattr(sandbox, 'workspace', None)
+    root = ''
+    if isinstance(workspace, (str, os.PathLike)):
+        root = os.path.abspath(os.path.expanduser(workspace))
+    latest: dict[str, tuple[str, str]] = {}
+    for call in writes:
+        raw = call.args.get('path')
+        body = call.args.get('content')
+        if not isinstance(raw, str) or not raw or '\x00' in raw:
+            continue
+        key, path = _write_target(raw, root)
+        if path is None or not isinstance(body, str):
+            latest.pop(key, None)
+        else:
+            latest[key] = (path, body)
+
+    expected = _comparison_body(content, artifact_type)
+    matches = [
+        path for path, body in latest.values() if _comparison_body(body, artifact_type) == expected
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _read_required_file(sandbox: ToolSandbox, path: str) -> str:
@@ -243,13 +297,14 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
 
         allowed_tools = self._allowed_tool_names(contract)
         schemas = tool_schemas(allowed_tools)
-        messages=self._build_messages(contract)
-        steps=0
+        allowed = set(allowed_tools)
+        writes: list[ToolCall] = []
+        messages = self._build_messages(contract)
         last_content = ''
 
-        while steps<contract.deadline_steps:
-            resp=self.llm.chat(messages,tools=schemas or None)
-            last_content=resp.content
+        for _ in range(contract.deadline_steps):
+            resp = self.llm.chat(messages, tools=schemas or None)
+            last_content = resp.content
 
             if not resp.tool_calls:
                 break
@@ -257,21 +312,26 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             messages.append(self._assistant_message(resp))
 
             for call in resp.tool_calls:
-                content = self._run_tool(call, set(allowed_tools))
+                result = self._run_tool(call, allowed)
+                if call.name == result.tool_name == 'file_write' and result.success:
+                    writes.append(call)
                 messages.append(
                     {
                         'role': 'tool',
                         'tool_call_id': call.id,
-                        'content': content,
+                        'content': result.content,
                     }
                 )
-            steps +=1
+        else:
+            # 耗尽轮次时仅有工具调用的中间回复，未收到可用于匹配的最终答复。
+            writes.clear()
 
         content, artifact_type = _prepare_artifact_content(last_content)
         return Artifact(
             task_id=contract.task_id,
             content=content,
             artifact_type=artifact_type,
+            file_path=_matching_write_path(writes, content, artifact_type, self.sandbox),
             quality=None,
         )
 
@@ -384,21 +444,22 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             ]
         return message
 
-    def _run_tool(self, call: ToolCall, allowed_tools: set[str]) -> str:
-        '''执行一次工具；任何失败都转成字符串，不抛给 ReAct 循环。'''
+    def _run_tool(self, call: ToolCall, allowed_tools: set[str]) -> ToolResult:
+        '''保留沙箱的成功标记，避免从工具回填文本猜测写入结果。'''
+        def failure(message: str) -> ToolResult:
+            return ToolResult(tool_name=call.name, success=False, content=f'Error: {message}')
+
         if call.name not in allowed_tools:
-            return f'Error: 工具 {call.name} 不在允许列表中'
+            return failure(f'工具 {call.name} 不在允许列表中')
 
         if call.args_error:
-            return f'Error: {call.args_error}'
+            return failure(call.args_error)
 
         if self.sandbox is None:
-            return 'Error: 沙箱未注入'
+            return failure('沙箱未注入')
 
         try:
-            result = self.sandbox.execute(call.name, call.args)
+            return self.sandbox.execute(call.name, call.args)
         except Exception as exc:  # noqa: BLE001 - 工具异常要给模型看
             logger.warning('工具 %s 执行异常：%s', call.name, exc)
-            return f'Error: {exc}'
-
-        return result.content
+            return failure(str(exc))

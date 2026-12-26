@@ -458,7 +458,7 @@ class OutputSpec(BaseModel):
 | `text`          | `.txt` |
 | 其他 / 未知     | `.txt` |
 
-> ⚠️ 扩展名**不看 `artifact.file_path` 的后缀**：该字段目前恒为 `None`，且属于模型可写字段，不能用来拼文件名。
+> ⚠️ 扩展名**不看 `artifact.file_path` 的后缀**。该字段仅提供文件写冲突证据，不能用来拼接导出文件名。
 > ⚠️ `manifest.json` 记**真实的 `artifact_type`**，读者以 manifest 为准，不要用扩展名反推内容形态。
 > ⚠️ 5.6 已落地：`agent.py` 按产出内容推断 `artifact_type`（JSON 对象/数组 → `data`、AST 可解析出代码语句 → `code`、Markdown 标题 → `report`、其余 → `text`）。
 
@@ -482,10 +482,12 @@ class OutputSpec(BaseModel):
 | `task_id`       | `str`               | 产出它的任务                                                            |
 | `content`       | `str`               | 内容本体                                                                |
 | `artifact_type` | `str`               | `text`/`code`/`data`/`report`                                   |
-| `file_path`     | `str \| None`        | 若落盘，相对 workspace 的路径                                           |
+| `file_path`     | `str \| None`        | 本次执行中，按各路径最后一次成功的 `file_write` 匹配最终正文。仅唯一匹配时记录任务目录内的规范化逻辑相对路径，否则为 `None` |
 | `quality`       | `float \| None`      | ⚠️ **未评分必须是 `None`**（ADR-04）                          |
 | `created_at`    | `float`             | 时间戳                                                                  |
 | `provenance`    | `Provenance \| None` | 见下（ADR-08）。**未归档时为 `None`**，归档时由 Orchestrator 填 |
+
+绝对路径、带尾点或尾空格的 Windows 路径别名只用于判断旧写入是否被覆盖，不写入 `file_path`。匹配 `code` 和 `data` 时，CRLF 与 LF 等价，允许末尾有无一个换行。额外空行、行尾空格和缩进仍参与比较。匹配过程不改动归档正文。
 
 **`Provenance`（来源链）**
 
