@@ -385,6 +385,8 @@ def update_status(self, task_id, status) -> None:
 | `constraints`         | `ContractConstraints` | 见下                               |
 | `deadline_steps`      | `int`                 | 最大执行步数                       |
 | `created_at`          | `float`               | —                                 |
+| `retry_attempt`       | `int`                 | 首次为 1，每次门控拒绝后的重试递增   |
+| `retry_feedback`      | `QualityResult \| None` | 最近一次门控拒绝的结果，首次为 None |
 
 **`ContractConstraints`（执行约束）**
 
@@ -456,7 +458,7 @@ class OutputSpec(BaseModel):
 | `text`          | `.txt` |
 | 其他 / 未知     | `.txt` |
 
-> ⚠️ 扩展名**不看 `artifact.file_path` 的后缀**：该字段目前恒为 `None`，且属于模型可写字段，不能用来拼文件名。
+> ⚠️ 扩展名**不看 `artifact.file_path` 的后缀**。该字段仅提供文件写冲突证据，不能用来拼接导出文件名。
 > ⚠️ `manifest.json` 记**真实的 `artifact_type`**，读者以 manifest 为准，不要用扩展名反推内容形态。
 > ⚠️ 5.6 已落地：`agent.py` 按产出内容推断 `artifact_type`（JSON 对象/数组 → `data`、AST 可解析出代码语句 → `code`、Markdown 标题 → `report`、其余 → `text`）。
 
@@ -480,10 +482,12 @@ class OutputSpec(BaseModel):
 | `task_id`       | `str`               | 产出它的任务                                                            |
 | `content`       | `str`               | 内容本体                                                                |
 | `artifact_type` | `str`               | `text`/`code`/`data`/`report`                                   |
-| `file_path`     | `str \| None`        | 若落盘，相对 workspace 的路径                                           |
+| `file_path`     | `str \| None`        | 本次执行中，按各路径最后一次成功的 `file_write` 匹配最终正文。仅唯一匹配时记录任务目录内的规范化逻辑相对路径，否则为 `None` |
 | `quality`       | `float \| None`      | ⚠️ **未评分必须是 `None`**（ADR-04）                          |
 | `created_at`    | `float`             | 时间戳                                                                  |
 | `provenance`    | `Provenance \| None` | 见下（ADR-08）。**未归档时为 `None`**，归档时由 Orchestrator 填 |
+
+绝对路径、带尾点或尾空格的 Windows 路径别名只用于判断旧写入是否被覆盖，不写入 `file_path`。匹配 `code` 和 `data` 时，CRLF 与 LF 等价，允许末尾有无一个换行。额外空行、行尾空格和缩进仍参与比较。匹配过程不改动归档正文。
 
 **`Provenance`（来源链）**
 
@@ -508,6 +512,7 @@ class QualityResult(BaseModel):
     feedback: str = ''               # 结构化反馈，会喂回给重试
     layer: str = ''                  # 'schema' | 'semantic' | 'impact' | 'none'
     details: list[LayerResult] = []  # 每层结果（含短路信息）
+    conflicts: list[Conflict] = []   # W6：L3/冲突证据（默认空）
 ```
 
 **`LayerResult`（每层一条）**
@@ -535,16 +540,35 @@ class ConflictType(str, Enum):
 
 **Conflict 实体**（定义在 `core/types.py`）
 
-| 字段              | 类型    | 说明                                            |
-| ----------------- | ------- | ----------------------------------------------- |
-| `conflict_id`   | `str` | `conf_<12hex>`                                |
-| `conflict_type` | `str` | 取 `ConflictType` 的 value。W6 收窄为枚举类型 |
-| `description`   | `str` | 供消解与日志使用                                |
+| 字段              | 类型           | 说明                                            |
+| ----------------- | -------------- | ----------------------------------------------- |
+| `conflict_id`     | `str`          | `conf_<12hex>`                                  |
+| `conflict_type`   | `ConflictType` | 五类冲突枚举；保留原有五种字符串值，现有比较兼容 |
+| `description`     | `str`          | 供消解与日志使用                                |
+| `task_ids`        | `list[str]`    | 涉及的任务 ID，默认空                           |
+| `artifact_ids`    | `list[str]`    | 涉及的成果物 ID，默认空                         |
+| `file_path`       | `str \| None`  | 文件写冲突时的规范化逻辑路径，默认 `None`       |
 
-`Resolution`（消解结论）在 W6 随消解策略一并定稿。
+**`DependencyEdge`（消解动作里的依赖边）**
 
-> **W2 明确**：`Resolution` **本次不冻结**。它依赖五种消解策略（串行化 / 定义方先行 / 并行对比取优 / 回滚等待 / 强制终止），
-> 策略没实现之前定形状只能靠猜。`conflict.py` 里原写「TODO(W2)」已改为 **TODO(W6)**，与本节一致。
+| 字段         | 类型   | 说明                         |
+| ------------ | ------ | ---------------------------- |
+| `task_id`    | `str`  | 等待方任务 ID                |
+| `depends_on` | `str`  | 被等待的任务 ID              |
+
+**`Resolution`（消解方案，W6 定稿）**
+
+| 字段                    | 类型                                                                         | 说明 |
+| ----------------------- | ---------------------------------------------------------------------------- | ---- |
+| `conflict_id`           | `str`                                                                        | 对应 `Conflict` 的 id |
+| `strategy`              | `Literal['serialize','define_first','compare','rollback_wait','terminate']`  | 消解策略 |
+| `dependency_edges`      | `list[DependencyEdge]`                                                       | 需新增的依赖边，默认空 |
+| `retry_task_ids`        | `list[str]`                                                                  | 需重跑的任务，默认空 |
+| `terminate_task_ids`    | `list[str]`                                                                  | 需强制终止的任务，默认空 |
+| `discard_artifact_ids`  | `list[str]`                                                                  | 需退役的违规产物，默认空 |
+| `preferred_artifact_id` | `str \| None`                                                                | `compare` 策略选中的产物，默认 `None` |
+
+> **W6 定稿**：`Resolution` 只描述消解策略与动作，由 `ConflictResolver.resolve()` 返回；实际校验并应用 DAG / 状态变更的是 Orchestrator（状态单一写方）。
 
 > 设计约束：`interface_mismatch` 与 `semantic_contradiction` 两类冲突实现成本较高，
 > 常见做法是只实现消解分支而省略检测分支，导致这两类冲突实际无法被发现。本项目要求五类检测全部落地（见 §5.6）。
@@ -992,7 +1016,7 @@ class Auctioneer:
     a. task_type 是否在 agent.task_types（或 '*'）
     b. required_tools 是否被 agent.tools 覆盖
     c. agent 是否 busy
-    → 不通过直接返回 None，**不调 LLM**
+    → 不通过则该 Agent 不参与竞标（记入 `BidRejection`），**不调 LLM**
 阶段 2（仅对通过者）：
     capability = 0.6 × 类型匹配 + 0.4 × 工具覆盖
     confidence = 0.4 × 静态匹配 + 0.6 × 历史成功率（无历史用 0.5 先验）
@@ -1020,7 +1044,7 @@ class Auctioneer:
 ### 测试点
 
 - [ ] `task_type='code'` 的任务派给 Coder，不是 General
-- [ ] 全部 Agent 不匹配 → 返回 None
+- [ ] 全部 Agent 不匹配 → `winner=None`，`reason=NO_MATCH`（返回 `AuctionResult`）
 - [ ] 忙碌 Agent 不参与竞标
 - [ ] 无历史时 confidence 不为 0
 
