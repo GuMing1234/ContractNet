@@ -21,8 +21,7 @@
              ▼
           ⑥ 任何一步抛异常 → 兜底到写死模板
 
-⚠️ 本模块只负责「初次分解」。重规划（replan）是 W5 的事，且涉及陷阱 5/6：
-   重规划后必须把下游的 depends_on 改接到新子任务的叶子节点，否则整链静默卡死。
+重规划返回替代 DAG 和叶子任务 ID，由 Orchestrator 改接下游依赖。
 '''
 
 from __future__ import annotations
@@ -45,17 +44,18 @@ VALID_TASK_TYPES = ('code', 'test', 'doc', 'analysis', 'design', 'review')
 MIN_TASKS = 3
 MAX_TASKS = 8
 
-# 一次重规划最多产出几个替代任务。拆得再多，粒度就细到 Agent 匹配不上了。
-# 条数本身就表达策略，不需要模型再做二选一：1 条 = 原粒度重做，多条 = 拆分。
 MAX_REPLAN_TASKS = 3
+_JSON_STRING_OR_TRAILING_COMMA = re.compile(r'("(?:[^"\\]|\\.)*")|,\s*(?=[}\]])')
+
+
+def _strip_json_trailing_commas(text: str) -> str:
+    '''只移除 JSON 结构里的尾逗号，保留已匹配的完整字符串。'''
+    return _JSON_STRING_OR_TRAILING_COMMA.sub(lambda match: match[1] or '', text)
 
 
 class ReplanError(Exception):
-    '''重规划无法安全完成。
+    '''重规划未能产出可改接的替代图。'''
 
-    只有「拆不动」才抛：子任务拆空、或新图没有叶子可改接。
-    调用方（Orchestrator）收到它就把失败任务置 FAILED —— FAILED 是终态，转不出去。
-    '''
 
 # task_type 的别名表：LLM 常写 implementation / documentation 这类词
 _TYPE_ALIASES = {
@@ -94,6 +94,7 @@ class Planner:
         self.last_replan_strategy = 'retry'
         # 重规划请求计数：写进 prompt，避免网关按 prompt 全文缓存把旧方案喂回来
         self._replan_seq = 0
+
     # ──────────────────────────────────────────
     # 对外接口
     # ──────────────────────────────────────────
@@ -126,34 +127,14 @@ class Planner:
             return self._build_dag(goal, self._template_specs(goal))
 
     def replan(self, failed_task: Task, reason: str) -> tuple[TaskDAG, list[str]]:
-        '''把失败任务重新分解成替代子任务图（§5.1 ②③，ADR-06）。
+        '''返回替代任务 DAG 和全部叶子 ID（§5.1、ADR-06）。
 
-        拆不拆、拆几条由 LLM 判断：reason 只作为「失败反馈数据」交给它，Planner 不做
-        关键词分类、也不要求它先声明策略 —— 条数自己表达意图（1 条 = 原粒度重做，
-        多条 = 拆分）。代码只负责校验它给出的方案能不能安全执行（数量区间 / 依赖 /
-        环 / 描述不重复 / task_type）。不修改原 DAG，也不碰下游任务的 depends_on
-        —— 加节点、改接下游、替代成功后把旧任务置 REPLANNED，全是 Orchestrator 的事。
-
-        返回 (new_dag, leaves)：
-            new_dag —— 替代子任务图，不设深度上限，Task.depth 不参与任何校验；
-            leaves —— 新图的叶子 task_id，下游要改接到这些节点上。这不是装饰：
-                      不改接，下游永远等不到 DONE，整条链静默卡死（ADR-06 的陷阱）。
-
-        边界（别在这里扩）：
-            拆分判断：交给 LLM；它不可用或输出不合格时兜底成 1 个原粒度任务 ——
-                      没有模型就无从判断该怎么拆，硬拆等于编造。
-            冲突：不因为 reason 里出现「冲突」就自行串行化。冲突检测与消解归
-                  ConflictResolver；确实要重拆某个任务时，由上游交来处理好的反馈。
-            资源 / 模型：不改 max_steps、deadline，不选模型 —— Orchestrator 改 Contract。
-            是否该重规划：调用方先把关。资源不足、超时恢复、模型切换、冲突消解都不该
-                        走到这里；否则模型也会对它们做出错误决策。
-
-        Raises:
-            ReplanError: 拆不出子任务，或新图没有叶子可改接。
-                调用方据此把任务置 FAILED，不要吞掉。
+        LLM 可生成 1～3 个任务，输出无效或不可用时重做一个同粒度任务。
+        替代根从失败任务的下一层开始计深度，后续节点沿最长依赖链递增。
+        Orchestrator 负责判断是否重规划、改接下游并更新原任务状态。
+        无法生成可改接的图时抛出 ReplanError。
         '''
         specs: list[dict] | None = None
-        source = 'template'          # llm / fallback / template；全部检查过了才落盘
 
         if self.llm is not None:
             try:
@@ -179,15 +160,10 @@ class Planner:
         if not leaves:
             raise ReplanError(f'重规划后的 DAG 没有叶子可改接（任务 {failed_task.task_id}）')
 
-        # 全部检查通过才落状态：抛了 ReplanError 的那次不该被记成「重规划成功」。
-        # 条数即策略，不再由模型声明，避免「声明 split 却只给 1 条」这类自相矛盾。
         self.last_replan_strategy = 'retry' if len(specs) == 1 else 'split'
         self.last_strategy = source
         return dag, leaves
 
-    # ──────────────────────────────────────────
-    # 重规划辅助：解析校验 / prompt / 规则兜底 / 组装 / 叶子
-    # ──────────────────────────────────────────
     @staticmethod
     def _parse_json_object(raw: str) -> dict:
         '''从一段可能很脏的文本里抠出 JSON 对象（只认对象，不认数组）。'''
@@ -207,20 +183,13 @@ class Planner:
         if start == -1 or end == -1 or end < start:
             raise ValueError('输出里找不到 JSON 对象')
 
-        body = re.sub(r',\s*([}\]])', r'\1', text[start:end + 1])   # 容忍尾逗号
-        data = json.loads(body)
-        if not isinstance(data, dict):
-            raise ValueError('顶层不是对象')
-        return data
+        body = _strip_json_trailing_commas(text[start:end + 1])
+        return json.loads(body)
 
     def _parse_replan_output(self, raw: str) -> list[dict]:
-        '''解析 {tasks: [...]} 并做硬校验；任何一项不合格都抛 ValueError 交给规则兜底。
+        '''严格校验数量、描述及依赖，失败则由调用方走兜底。
 
-        只认一个字段：tasks。条数自己表达意图，不要求模型声明 mode —— 少一个字段
-        就少一类「声明与产出不符」的错，也少一个非法值。
-
-        依赖只接受「指向更早元素的整数下标」；写错整份作废，不能交给 _clean_specs
-        删掉了事（删掉依赖等于把「先修完再测」悄悄改成并行，语义被改而图看着有效）。
+        在清洗前校验依赖，防止丢掉先后关系后把原本串行的任务当成并行。
         '''
         data = self._parse_json_object(raw)
         tasks = data.get('tasks')
@@ -255,12 +224,7 @@ class Planner:
 
     @staticmethod
     def _reject_duplicates(specs: list[dict]) -> None:
-        '''任意两条不能是同一件事（O(n^2)，n <= MAX_REPLAN_TASKS）。
-
-        代码读不懂语义，只能挡住最明显的「同一句话写两遍」：去掉空白与标点后，两条
-        完全相同，或短的被长的整段包含且长度占比 >= 0.9。阈值取 0.9 而不是 0.7：
-        0.7 会把「实现 X」+「实现 X 测试」这种真任务误杀（长度比 0.75）。
-        '''
+        '''拒绝相同或近似重复的描述，保留「实现 X」与「实现 X 测试」这类分工。'''
         def normalise(value: str) -> str:
             return re.sub(r'[^\w]', '', str(value)).lower()
 
@@ -308,11 +272,7 @@ class Planner:
 '''
 
     def _replan_specs(self, failed_task: Task, reason: str) -> list[dict]:
-        '''LLM 不可用或输出不合格时的规则兜底：1 个原粒度任务。
-
-        没有模型就无从判断该怎么拆，硬拆等于编造；原粒度重做对任何失败都安全。
-        调用方已把关「这次失败是否适合重规划」，所以这里不需要再按原因猜策略。
-        '''
+        '''LLM 不可用或输出不合格时，按原粒度重做一个任务。'''
         base = (failed_task.description or '').strip() or '原任务'
         why = (reason or '').strip()[:60] or '未给出明确原因'
         return [
@@ -322,14 +282,14 @@ class Planner:
 
     def _assemble_replan(self, failed_task: Task, specs: list[dict]) -> TaskDAG:
         '''建替代子任务图，并把父任务的输入产物继承给每个替代任务。'''
-        dag = self._build_dag(failed_task.description, specs)
+        dag = self._build_dag(failed_task.description, specs, base_depth=failed_task.depth + 1)
         for task in dag.tasks.values():
             task.input_artifacts = list(dict.fromkeys(failed_task.input_artifacts))
         return dag
 
     @staticmethod
     def _leaf_ids(dag: TaskDAG) -> list[str]:
-        '''新图里没有后继的节点 —— 下游必须改接到这些 task_id 上。'''
+        '''返回新图中没有后继的节点 ID。'''
         depended = {dep for task in dag.tasks.values() for dep in task.depends_on}
         return [task_id for task_id in dag.tasks if task_id not in depended]
 
@@ -380,8 +340,7 @@ class Planner:
         if start == -1 or end == -1 or end < start:
             raise ValueError('输出里找不到 JSON 数组')
 
-        body = text[start:end + 1]
-        body = re.sub(r',\s*([}\]])', r'\1', body)      # 容忍尾逗号
+        body = _strip_json_trailing_commas(text[start:end + 1])
 
         data = json.loads(body)
         if not isinstance(data, list):
@@ -525,9 +484,24 @@ class Planner:
         return 'code'
 
     # ──────────────────────────────────────────
-    # ⑤ 组装 TaskDAG：数组下标 → 真实 task_id
+    # ⑤ 组装 TaskDAG：数组下标 → 真实 task_id，并计算 depth
     # ──────────────────────────────────────────
-    def _build_dag(self, goal: str, specs: list[dict]) -> TaskDAG:
+    def _build_dag(self, goal: str, specs: list[dict], *, base_depth: int = 0) -> TaskDAG:
+        '''把 specs 组装成 TaskDAG，并就地算好每个任务的 depth（§5.1 后处理第 5 步）。
+
+        depth 口径：根任务 = base_depth；其他任务 = 最深的前置任务 + 1。
+        base_depth 留给重规划继承：replan 传 failed_task.depth + 1，新子任务从原任务的
+        下一层算起，不需要事后统一加偏移（加两次会让深度指数膨胀、提前撞上限）。
+
+        ⚠️ depends_on 里指向图外的 id 直接跳过：这里只保证 depth 算得出来，不负责报错；
+           「依赖缺失视为未就绪」由 TaskDAG.ready_tasks 负责，两处语义不同，别混用。
+        ⚠️ 检出环抛 ValueError，表示图不合法；抛出即整次构建作废，无需回滚 visiting。
+        ⚠️ goal 只是 TaskDAG 的调试标签，全仓没有读它的生产代码；
+           重规划传入被替代任务的描述即可，不要为它去缓存 plan() 的状态。
+        '''
+        if base_depth < 0:
+            raise ValueError(f'base_depth 不能小于 0：{base_depth}')
+
         dag = TaskDAG(goal=goal)
         tasks = [
             Task(description=spec['description'], task_type=spec['task_type'])
@@ -539,8 +513,41 @@ class Planner:
         ids = [task.task_id for task in tasks]
         for index, spec in enumerate(specs):
             tasks[index].depends_on = [
-                ids[dep] for dep in spec['dependencies'] if 0 <= dep < len(ids)
+                ids[dep]
+                for dep in spec['dependencies']
+                if 0 <= dep < len(ids)
             ]
+
+        # 记忆化递归：同一节点只算一次（菱形依赖不会重复下沉），成环立即抛出。
+        depths: dict[str, int] = {}
+        visiting: set[str] = set()
+
+        def assign_depth(task_id: str) -> int:
+            if task_id in depths:
+                return depths[task_id]
+            if task_id in visiting:
+                raise ValueError(f'构建 TaskDAG 时检测到环：{task_id}')
+
+            visiting.add(task_id)
+            task = dag.tasks[task_id]
+            dependency_depths = [
+                assign_depth(dep)
+                for dep in task.depends_on
+                if dep in dag.tasks
+            ]
+
+            if dependency_depths:
+                task.depth = max(base_depth, max(dependency_depths) + 1)
+            else:
+                task.depth = base_depth
+
+            visiting.remove(task_id)    # 只有算完才移除；抛出时整次构建作废，无需回滚
+            depths[task_id] = task.depth
+            return task.depth
+
+        for task_id in ids:
+            assign_depth(task_id)
+
         return dag
 
     # ──────────────────────────────────────────

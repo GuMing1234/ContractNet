@@ -6,11 +6,17 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import sys
+from pathlib import Path
+
 import pytest
 
 from contractnet.tools.builtins import (
     BuiltinResult,
     ToolError,
+    _shell_env,
     code_run,
     file_read,
     file_write,
@@ -120,3 +126,21 @@ def test_test_run_passes(tmp_path):
     result = run_test_target(str(case), timeout=60)
     assert result.exit_code == 0
     assert "passed" in result.content.lower()
+
+
+def test_shell_env_prepends_current_python():
+    env = _shell_env()
+    python_dir = str(Path(sys.executable).resolve().parent)
+    assert env["PATH"].split(os.pathsep)[0] == python_dir
+
+
+def test_shell_code_run_uses_current_python():
+    if os.name != "nt" and shutil.which("bash") is None:
+        pytest.skip("bash 不可用")
+    result = code_run(
+        'python -c "import sys; print(sys.executable)"',
+        language="bash",
+    )
+    assert result.exit_code == 0, result.content
+    output = result.content.strip().splitlines()[-1].strip()
+    assert Path(output).resolve() == Path(sys.executable).resolve()
