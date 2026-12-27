@@ -5,6 +5,7 @@
 > 环境：Windows · Python 3.13.9 · pytest 9.2.0
 > 方法：**离线单测**（Mock / 假网关），本次未调用真实模型；真实调用证据不在此表。
 > 范围：组长指定的三条 —— 重规划改接（6.1/6.2）、下游沙箱导入（6.3）、失败反馈与回放（6.4）。
+> **补录**：2026-12-27，基线 `dev@178efb7`（#115/#116/#117 已合），6.5–6.7 见 §5。
 
 ## 一行结论
 
@@ -100,13 +101,60 @@
 
 ---
 
-## 5. 待补（组长说等接通后补录）
+## 5. 补录：6.5–6.7（2026-12-27，基线 `dev@178efb7`）
 
-| 项 | 负责人 | 当前状态 |
-|---|---|---|
-| 6.5 冲突检测（文件写 / 依赖违规 / 接口 AST / 语义抽样） | R7 贺持 | #111、#112、#113 已合，待组长确认是否现在收 |
-| 6.6 死锁 / ALL_BUSY | R3 郭精蕾 | 待 R3 |
-| 6.7 L3 影响校验 | R6 贺之瀚 / R7 | #114 已合，待组长确认是否现在收 |
+> #115 合入 Orchestrator 冲突消解（6.5–6.6），#116 合入归档前 L3 复核（6.7），#117 合入 `detect_impact` 关联校验与语义取舍证据。
+> 以下为补录的端到端结果。
+
+### 5.1 文件冲突 / 依赖违规 / 死锁退出（6.5 / 6.6）
+
+- **运行命令**
+  ```powershell
+  python -X utf8 -m pytest -q tests/test_orchestrator_conflicts.py tests/test_conflict.py
+  ```
+- **预期**
+  - `test_file_collision_is_serialized_before_dispatching_downstream`：A/B 写同一路径 → Orchestrator 应用 `serialize`：B 的旧产物退役、重跑为新任务，C 改依赖新任务，`result.success == True`，最后 `detect()` 为空。
+  - `test_interface_mismatch_reruns_only_caller_and_passes_conflict_evidence`：接口冲突只重跑调用方，冲突证据进入下一份契约。
+  - `test_serialization_refuses_to_rewire_a_downstream_that_has_started`：下游已开始时拒绝改接，原图不变。
+  - `test_dependency_rollback_discards_only_own_output_and_waits_for_parent`：依赖违规滚回等待，只退役自己的产物。
+  - `test_wait_cycle_terminates_run_according_to_existing_transitions`（2 组）：等待环 → 选定终止任务 → `success == False`、`stalled == False`。
+  - `test_all_busy_waits_and_then_awards_without_a_dependency_cycle`：ALL_BUSY 等待后恢复派发。
+  - `tests/test_conflict.py`：五类冲突检测与消解策略（含 `detect_impact` 关联校验、语义取舍）。
+- **实际结果**
+  ```
+  tests/test_orchestrator_conflicts.py   7 passed
+  tests/test_conflict.py                27 passed
+  ```
+- **判定**：通过。
+
+### 5.2 归档前 L3 影响复核（6.7）
+
+- **运行命令**
+  ```powershell
+  python -X utf8 -m pytest -q tests/test_l3_archive_recheck.py tests/test_quality_gate.py
+  ```
+- **预期**
+  - `test_cli_shares_store_with_quality_gate`：CLI 构造的 Orchestrator 与 QualityGate 共用同一个 Store。
+  - `test_concurrent_impact_candidates_are_rechecked_before_store_write`（3 组）：并发两个候选写同一路径 → 后到被拒并重试；`max_retries=1` 时整轮失败且只写 1 次；重试后成功，旧候选未写入 Store；不同路径并行不重试。
+  - `test_actual_file_write_retries_after_impact_and_hands_off_to_child`：真实工具写入冲突 → 重试 → 下游拿到新内容。
+  - `tests/test_quality_gate.py`：L3 短路、无裁判 `score=None`、文件/接口/语义冲突证据、共享 Store 冲突→重试。
+- **实际结果**
+  ```
+  tests/test_l3_archive_recheck.py  5 passed
+  tests/test_quality_gate.py       52 passed, 1 skipped
+  ```
+- **判定**：通过。
+
+### 5.3 更新后的全量结果
+
+- `python -X utf8 -m pytest -q`：**534 passed, 3 failed, 2 skipped**（3 条 failed 同 §4 的本机环境原因）。
+- `python -X utf8 examples/quickstart.py`：`成功：True`，`成果物：4 个`。
+- 相比 12-26 收集时的 519 passed，新增 15 条通过用例（#115/#116/#117）。
+
+### 5.4 仍待确认
+
+- 强制终止 `PENDING/BIDDING → FAILED` 的状态表变更（#115 现按现有状态表让整轮失败退出并记录受害任务）需团队确认。
+- 冲突 / 死锁 / L3 的补录以本节为准，待组长汇总。
 
 ---
 
@@ -114,10 +162,12 @@
 
 ```powershell
 git fetch upstream
-git checkout 5e774e3
+git checkout 178efb7
 python -X utf8 -m pytest -q tests/test_replan.py tests/test_planner.py
 python -X utf8 -m pytest -q tests/test_artifact_handoff.py tests/test_task_sandbox.py
 python -X utf8 -m pytest -q tests/test_retry_feedback.py tests/test_gateway.py
+python -X utf8 -m pytest -q tests/test_orchestrator_conflicts.py tests/test_conflict.py
+python -X utf8 -m pytest -q tests/test_l3_archive_recheck.py tests/test_quality_gate.py
 python -X utf8 -m pytest -q
 python -X utf8 examples/quickstart.py
 ```
