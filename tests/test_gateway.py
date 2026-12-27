@@ -494,3 +494,14 @@ def test_complete_different_feedback_gets_new_response():
     assert gw.complete("attempt 1") == "first"
     assert gw.complete("attempt 2 feedback=bad") == "second"
     assert len(client.completions.calls) == 2
+
+
+def test_chat_exposes_trace_fields():
+    client = FakeClient([_Response("ok", usage=(3, 4, 7))])
+    gw = make_gateway(client)
+    response = gw.chat([{"role": "user", "content": "x"}])
+
+    assert response.model == "fake"
+    assert response.total_tokens == 7
+    assert response.latency_ms >= 0
+    assert response.cached is False
