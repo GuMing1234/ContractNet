@@ -15,21 +15,15 @@ from __future__ import annotations
 import logging
 
 from contractnet.cli import build_orchestrator
-from contractnet.observability import get_tracer
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format='%(levelname)-7s %(message)s')
-    # ⚠️ 必须用 get_tracer()，不要 Tracer()：自己 new 会拿到另一个 trace_id，
-    #    这里的 span 就和 Orchestrator 内部打的 span 拼不成同一棵树（W3 定）。
-    tracer = get_tracer()
-
     goal = '实现一个带 JWT 认证的 Todo API，包含测试和文档'
     print(f'\n目标：{goal}\n' + '=' * 60)
 
-    with tracer.span('orchestrator.run', goal='顺手的 Todo API'):
-        orch = build_orchestrator()
-        result = orch.run(goal)
+    orch = build_orchestrator()
+    result = orch.run(goal)
 
     print('=' * 60)
     print(f'成功：{result.success}')

@@ -1,14 +1,16 @@
-'''Tracer 接线验证（W3）。
-
-W3 的验收是「别人照清单加一行 span，不报错、不用改签名」，
-所以这里测的不是 Tracer 内部实现，而是：接上 `get_tracer()` 之后，
-输出里确实出现了那条 span，名字和属性都对得上。
-'''
+'''验证调度器的 span 接线，以及同一轮并发任务的 trace 层级。'''
 
 from __future__ import annotations
 
+from threading import Barrier
+from types import SimpleNamespace
+
+from contractnet.config import ScoringWeights
+from contractnet.core.agent import BaseAgent
+from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import Orchestrator
-from contractnet.core.types import AuctionResult, NoBidReason, Task, TaskDAG
+from contractnet.core.quality_gate import QualityGate
+from contractnet.core.types import Artifact, AuctionResult, NoBidReason, Task, TaskDAG
 from contractnet.observability import Tracer, get_tracer, reset_tracer
 
 
@@ -61,3 +63,50 @@ def test_run_one_emits_task_run_span(capsys):
     assert f'task.run task_id={task.task_id}' in out, 'span 名或属性没传进去'
     # 开始一行 + 结束一行；只有一行说明 span 没正常闭合（异常被吞或 finally 没跑）
     assert out.count('task.run') == 2
+
+
+def test_run_groups_overlapping_task_spans_under_goal(capsys):
+    reset_tracer()
+    trace_id = get_tracer().trace_id
+    goal = '并发追踪'
+    dag = TaskDAG(goal=goal)
+    task_ids = ('a', 'b')
+    for task_id in task_ids:
+        dag.add(Task(task_id=task_id, description=task_id))
+
+    def plan(goal):
+        with get_tracer().span('planner.plan', goal_len=len(goal)):
+            return dag
+
+    execution = Barrier(2, timeout=5)
+
+    def execute(contract):
+        with get_tracer().span('execute', task_id=contract.task_id):
+            execution.wait()
+        return Artifact(task_id=contract.task_id, content='ok')
+
+    orch = Orchestrator(
+        SimpleNamespace(plan=plan), Auctioneer(ScoringWeights()), QualityGate(), max_concurrent=2,
+    )
+    for name in ('worker_a', 'worker_b'):
+        agent = BaseAgent(name, name, ['*'])
+        agent.execute = execute
+        orch.register(agent)
+
+    result = orch.run(goal)
+
+    assert result.success and result.metrics['done'] == 2
+    lines = capsys.readouterr().out.splitlines()
+    prefix = f'[{trace_id}]'
+    assert all(line.startswith(prefix) for line in lines)
+    assert lines[0] == f'{prefix} ▶ goal goal_len={len(goal)}'
+    assert lines[1] == f'{prefix}   ▶ planner.plan goal_len={len(goal)}'
+    assert lines[-1].startswith(f'{prefix} ◀ goal ')
+    for task_id in task_ids:
+        task_span = lines.index(f'{prefix}   ▶ task.run task_id={task_id}')
+        nested_span = lines.index(f'{prefix}     ▶ execute task_id={task_id}')
+        closing_span, = [
+            index for index, line in enumerate(lines)
+            if line.startswith(f'{prefix}   ◀ task.run ') and line.endswith(f' task_id={task_id}')
+        ]
+        assert task_span < nested_span < closing_span < len(lines) - 1
