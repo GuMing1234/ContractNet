@@ -593,8 +593,8 @@ def detect_impact(
             if _norm_path(c.file_path) == cand_path:
                 out.append(Conflict(
                     conflict_type=ConflictType.FILE_WRITE,
-                    task_ids=[candidate.task_id, c.task_id],
-                    artifact_ids=[candidate.artifact_id, c.artifact_id],
+                    task_ids=[c.task_id, candidate.task_id],
+                    artifact_ids=[c.artifact_id, candidate.artifact_id],
                     file_path=cand_path,
                     description=(
                         f'文件写冲突：候选 {candidate.task_id} 与 {c.task_id} '
@@ -640,8 +640,8 @@ def detect_impact(
                     seen.add(key)
                     out.append(Conflict(
                         conflict_type=ConflictType.INTERFACE_MISMATCH,
-                        task_ids=[candidate.task_id, c.task_id],
-                        artifact_ids=[candidate.artifact_id, c.artifact_id],
+                        task_ids=[c.task_id, candidate.task_id],
+                        artifact_ids=[c.artifact_id, candidate.artifact_id],
                         description=(
                             f'接口不一致：{c.task_id} 调用候选 {candidate.task_id} '
                             f'的 {name} 与定义不匹配（{reason}）'
