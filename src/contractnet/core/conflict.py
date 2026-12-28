@@ -638,10 +638,12 @@ def detect_impact(
                 key = (candidate.task_id, c.task_id, name)
                 if reason and key not in seen:
                     seen.add(key)
+                    # 接口冲突：定义方在前、调用方在后
+                    # 此分支 candidate 是定义方，旧的 c 是调用方
                     out.append(Conflict(
                         conflict_type=ConflictType.INTERFACE_MISMATCH,
-                        task_ids=[c.task_id, candidate.task_id],
-                        artifact_ids=[c.artifact_id, candidate.artifact_id],
+                        task_ids=[candidate.task_id, c.task_id],
+                        artifact_ids=[candidate.artifact_id, c.artifact_id],
                         description=(
                             f'接口不一致：{c.task_id} 调用候选 {candidate.task_id} '
                             f'的 {name} 与定义不匹配（{reason}）'
