@@ -488,6 +488,9 @@ def test_detect_impact_file_and_interface_deterministic():
     kinds = {c.conflict_type for c in conflicts}
     assert ConflictType.FILE_WRITE in kinds
     assert ConflictType.INTERFACE_MISMATCH in kinds
+    for conflict in conflicts:
+        assert conflict.task_ids == ['task_a', 'task_b']
+        assert conflict.artifact_ids == ['art_a', 'art_b']
 
 def test_detect_impact_semantic_and_fail_closed():
     committed = make_artifact('task_a', 'art_a')
@@ -533,6 +536,7 @@ def test_detect_impact_semantic_conflict_evidence_enables_compare():
     conflict = conflicts[0]
     assert conflict.conflict_type == ConflictType.SEMANTIC_CONTRADICTION
     assert conflict.artifact_ids == ['art_a', 'art_b']
+    assert conflict.task_ids == ['task_a', 'task_b']
     res = ConflictResolver().resolve(conflict, TaskDAG(goal='g'))
     assert res.strategy == 'compare'
     assert res.preferred_artifact_id == 'art_b'
@@ -561,3 +565,60 @@ def test_detect_impact_judge_error_stays_unresolved_without_discard():
     assert res.strategy == 'compare'
     assert res.preferred_artifact_id is None
     assert res.discard_artifact_ids == []
+
+def test_detect_impact_interface_resolves_candidate_caller_to_definition():
+    # 正向：旧任务定义，新候选调用
+    committed = make_artifact('task_a', 'art_a')
+    committed.content = 'def f(x, y):\n    return x + y\n'
+    candidate = make_artifact('task_b', 'art_b')
+    candidate.content = 'result = f(1)\n'
+    candidate.provenance = Provenance(
+        produced_by='ctr_b', agent_id='agent_b', parent_artifact_ids=['art_a']
+    )
+    dag = make_dag(
+        Task(task_id='task_a', description='A'),
+        Task(task_id='task_b', description='B'),
+    )
+    conflicts = detect_impact(candidate, [committed])
+    im = [
+        c for c in conflicts
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
+    assert len(im) == 1
+    # 定义方(旧 task_a) 在前，调用方(新 task_b) 在后
+    assert im[0].task_ids == ['task_a', 'task_b']
+    assert im[0].artifact_ids == ['art_a', 'art_b']
+    res = ConflictResolver().resolve(im[0], dag)
+    assert res.strategy == 'define_first'
+    edges = [(e.task_id, e.depends_on) for e in res.dependency_edges]
+    assert edges == [('task_b', 'task_a')]     # 调用方等定义方
+    assert res.retry_task_ids == ['task_b']    # 只重跑调用方
+
+
+def test_detect_impact_interface_resolves_old_caller_to_candidate_definition():
+    # 反向：旧任务调用，新候选定义
+    committed = make_artifact('task_a', 'art_a')
+    committed.content = 'result = f(1)\n'
+    candidate = make_artifact('task_b', 'art_b')
+    candidate.content = 'def f(x, y):\n    return x + y\n'
+    candidate.provenance = Provenance(
+        produced_by='ctr_b', agent_id='agent_b', parent_artifact_ids=['art_a']
+    )
+    dag = make_dag(
+        Task(task_id='task_a', description='A'),
+        Task(task_id='task_b', description='B'),
+    )
+    conflicts = detect_impact(candidate, [committed])
+    im = [
+        c for c in conflicts
+        if c.conflict_type == ConflictType.INTERFACE_MISMATCH
+    ]
+    assert len(im) == 1
+    # 定义方(新 task_b) 在前，调用方(旧 task_a) 在后
+    assert im[0].task_ids == ['task_b', 'task_a']
+    assert im[0].artifact_ids == ['art_b', 'art_a']
+    res = ConflictResolver().resolve(im[0], dag)
+    assert res.strategy == 'define_first'
+    edges = [(e.task_id, e.depends_on) for e in res.dependency_edges]
+    assert edges == [('task_a', 'task_b')]     # 调用方(旧 task_a) 等定义方(新 task_b)
+    assert res.retry_task_ids == ['task_a']    # 只重跑调用方
