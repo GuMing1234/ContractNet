@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from contractnet.core.types import Artifact, Event, EventType, Provenance
 from contractnet.memory.store import StateStore
 
@@ -183,3 +185,57 @@ def test_retire_artifact_unknown_or_repeated_returns_false():
     assert store.retire_artifact('art_once') is True
     assert store.retire_artifact('art_once') is False
     assert store.all_artifacts() == []
+
+def test_events_save_load_roundtrip_with_chinese_payload(tmp_path):
+    store = StateStore()
+    events = [
+        Event(trace_id='trace_a', task_id='t1', event_type=EventType.TASK_CREATED,
+              payload={'attempt': 1, 'feedback': '中文反馈'}),
+        Event(trace_id='trace_a', task_id='t1', event_type=EventType.GATE_FAILED,
+              payload={'reason': '格式错误', 'score': None}),
+        Event(trace_id='trace_b', task_id='t2', event_type=EventType.BID_RECEIVED),
+    ]
+    for e in events:
+        store.log_event(e)
+    path = tmp_path / 'trace_a' / 'events.jsonl'
+    assert store.save_events(path, trace_id='trace_a') == 2
+    loaded = store.load_events(path)
+    assert loaded == events[:2]
+
+    assert store.save_events(path) == 3          # 覆盖写，不追加
+    assert store.load_events(path) == events
+    assert store.load_events(path, trace_id='trace_b') == [events[2]]
+
+def test_load_events_corrupt_line_reports_line_number_and_keeps_store_empty(tmp_path):
+    path = tmp_path / 'events.jsonl'
+    path.write_text('{not-json}\n', encoding='utf-8')
+    store = StateStore()
+    with pytest.raises(ValueError, match='第 1 行'):
+        store.load_events(path)
+    assert store.events() == []
+
+def test_save_events_snapshot_with_concurrent_log_event(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = StateStore()
+    for i in range(50):
+        store.log_event(Event(trace_id='trace_a', event_type=EventType.TASK_CREATED,
+                              payload={'i': i}))
+    path = tmp_path / 'events.jsonl'
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(store.log_event, Event(
+                trace_id='trace_a', event_type=EventType.TASK_AWARDED, payload={'n': i}))
+            for i in range(50)
+        ]
+        saved = pool.submit(store.save_events, path).result()
+        for f in futures:
+            f.result()
+    all_events = store.events('trace_a')
+    loaded = store.load_events(path)
+    assert len(all_events) == 100
+    assert len(loaded) == saved
+    assert len(loaded) >= 50
+    assert [e.event_id for e in loaded] == [
+        e.event_id for e in all_events[:len(loaded)]
+    ]

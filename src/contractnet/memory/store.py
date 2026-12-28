@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from threading import Lock
 
 from contractnet.core.types import Artifact, Event
@@ -21,6 +22,7 @@ class StateStore:
         self._events: list[Event] = []
         self._retired: set[str] = set()
         self._artifact_lock = Lock()
+        self._event_lock = Lock()
 
     def save_artifact(self, artifact: Artifact) -> str:
         with self._artifact_lock:
@@ -63,14 +65,44 @@ class StateStore:
 
     def log_event(self, event: Event) -> None:
         '''记录事件（用于回放）。'''
-        self._events.append(event)
+        with self._event_lock:
+            self._events.append(event)
 
     def events(self, trace_id: str | None = None) -> list[Event]:
-        '''取出事件。给定 trace_id 时只返回该次执行产生的事件。
+        '''按写入顺序取出事件；给定 trace_id 时只返回该次执行的事件。'''
+        with self._event_lock:
+            if trace_id is None:
+                return list(self._events)
+            return [e for e in self._events if e.trace_id == trace_id]
 
-        ⚠️ Orchestrator 尚未调用 `log_event`，当前生产路径上事件列表恒为空；
-           过滤逻辑本身已有单元测试覆盖。接入归 W5（5.2）。
-        '''
-        if trace_id is None:
-            return list(self._events)
-        return [e for e in self._events if e.trace_id == trace_id]
+    def save_events(self, path: str | Path, trace_id: str | None = None) -> int:
+        '''把有序事件覆盖写入 JSONL 文件；可按 trace_id 过滤；返回写出条数。'''
+        target = Path(path)
+        with self._event_lock:
+            selected = (
+                list(self._events)
+                if trace_id is None
+                else [e for e in self._events if e.trace_id == trace_id]
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('w', encoding='utf-8', newline='\n') as fh:
+            for event in selected:
+                fh.write(event.model_dump_json() + '\n')
+        return len(selected)
+
+    def load_events(
+        self, path: str | Path, trace_id: str | None = None
+    ) -> list[Event]:
+        '''从 JSONL 按文件顺序读回事件；跳过空白行；坏行抛 ValueError（1 起始行号）。'''
+        events: list[Event] = []
+        with Path(path).open('r', encoding='utf-8') as fh:
+            for lineno, line in enumerate(fh, 1):
+                if not line.strip():
+                    continue
+                try:
+                    events.append(Event.model_validate_json(line))
+                except ValueError as exc:
+                    raise ValueError(f'事件日志第 {lineno} 行无法解析：{exc}') from exc
+        if trace_id is not None:
+            return [e for e in events if e.trace_id == trace_id]
+        return events

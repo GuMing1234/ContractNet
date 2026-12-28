@@ -2172,6 +2172,8 @@ get_artifact(artifact_id: str) -> Artifact | None
 all_artifacts() -> list[Artifact]
 log_event(e: Event) -> None
 events(trace_id: str | None = None) -> list[Event]
+save_events(path: str | Path, trace_id: str | None = None) -> int
+load_events(path: str | Path, trace_id: str | None = None) -> list[Event]
 
 # ── Tracer ──
 span(name: str, **attrs) -> ContextManager
