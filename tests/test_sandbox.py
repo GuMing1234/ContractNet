@@ -374,3 +374,11 @@ def test_materialize_inputs_allows_exact_max_file_write_bytes(tmp_path):
     )
 
     assert (tmp_path / "task_down" / "inputs" / "art_ok.txt").read_bytes() == b"1234"
+
+
+def test_tool_result_exposes_trace_fields(tmp_path):
+    result = make(tmp_path).execute("list_dir", {"path": "."})
+
+    assert result.tool_name == "list_dir"
+    assert result.duration_ms >= 0
+    assert result.truncated is False
