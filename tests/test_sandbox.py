@@ -393,3 +393,11 @@ def test_materialize_inputs_enforces_manifest_byte_limit(tmp_path):
             ]
         )
     assert not (tmp_path / "task_down" / "inputs").exists()
+
+
+def test_tool_result_exposes_trace_fields(tmp_path):
+    result = make(tmp_path).execute("list_dir", {"path": "."})
+
+    assert result.tool_name == "list_dir"
+    assert result.duration_ms >= 0
+    assert result.truncated is False
