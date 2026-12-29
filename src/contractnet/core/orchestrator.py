@@ -26,6 +26,8 @@ from contractnet.core.types import (
     ConflictType,
     Contract,
     ContractConstraints,
+    Event,
+    EventType,
     LayerResult,
     NoBidReason,
     Provenance,
@@ -121,6 +123,12 @@ class Orchestrator:
         '''
         raise NotImplementedError('W7 实现')
 
+    def _record_event(self, event_type: EventType, task: Task, **payload) -> None:
+        self.store.log_event(Event(
+            trace_id=get_tracer().trace_id, task_id=task.task_id,
+            event_type=event_type, payload=payload,
+        ))
+
     def run(self, goal: str) -> RunResult:
         '''主循环：把就绪任务提交给线程池，任一完成就回收并重新派发。
 
@@ -130,6 +138,11 @@ class Orchestrator:
         '''
         dag = self.planner.plan(goal)
         logger.info('目标已分解为 %d 个子任务', len(dag.tasks))
+        for task in dag.tasks.values():
+            self._record_event(
+                EventType.TASK_CREATED, task, depends_on=task.depends_on.copy(),
+                status=task.status.value, artifact_id=task.output_artifact_id,
+            )
 
         produced: list[Artifact] = []
         relaxed: set[str] = set()      # 无人竞标只放宽重发一次（§3.3）；不写 Task 字段
@@ -291,6 +304,10 @@ class Orchestrator:
                 dag.update_status(task.task_id, TaskStatus.DONE)
                 self._serialized_inputs.pop(task.task_id, None)
                 produced.append(outcome)
+                self._record_event(
+                    EventType.GATE_PASSED, task, artifact_id=outcome.artifact_id,
+                    input_artifacts=task.input_artifacts.copy(),
+                )
                 logger.info('任务 %s 完成，已归档 %s', task.task_id, outcome.artifact_id)
                 return
 
@@ -299,10 +316,19 @@ class Orchestrator:
                 dag.update_status(task.task_id, TaskStatus.FAILED)
                 return
             try:
-                self._apply_replan(dag, task, replacement, leaves)
+                rewired = self._apply_replan(dag, task, replacement, leaves)
             except (ValueError, TypeError, AttributeError) as exc:
                 logger.error('任务 %s 的替代方案无效：%s', task.task_id, exc)
                 dag.update_status(task.task_id, TaskStatus.FAILED)
+                self._record_event(
+                    EventType.REPLAN_TRIGGERED, task, status=task.status.value, reason=str(exc),
+                )
+            else:
+                self._record_event(
+                    EventType.REPLAN_TRIGGERED, task, status=task.status.value, leaf_ids=leaves.copy(),
+                    replacements={key: dag.tasks[key].depends_on.copy() for key in replacement.tasks},
+                    rewired={key: deps.copy() for key, deps in rewired.items()},
+                )
 
     def _resolve_ordered_conflicts(self, dag: TaskDAG, retries: dict[str, int]) -> None:
         """在下一次派发前消解有明确执行顺序的冲突。"""
@@ -468,7 +494,7 @@ class Orchestrator:
     @staticmethod
     def _apply_replan(
         dag: TaskDAG, task: Task, replacement: TaskDAG, leaves: list[str],
-    ) -> None:
+    ) -> dict[str, list[str]]:
         '''持锁校验候选图。全部检查通过后才提交，保留在途任务的对象引用。'''
         if not isinstance(replacement, TaskDAG) or not replacement.tasks:
             raise ValueError('替代图为空或类型错误')
@@ -528,6 +554,7 @@ class Orchestrator:
         for key, depth in depths.items():
             dag.tasks[key].depth = depth
         logger.info('任务 %s 已替换，叶子=%s，改接后继=%s', task.task_id, leaves, list(rewired))
+        return rewired
 
     @staticmethod
     def _updated_depths(
@@ -745,17 +772,25 @@ class Orchestrator:
             if task.status is not TaskStatus.REVIEWING or task.task_id in self._timed_out:
                 return None
             task.retry_count += 1
-            if self._cancel_event.is_set():
+            cancelled = self._cancel_event.is_set()
+            can_retry = task.retry_count < task.max_retries
+            at_depth_limit = not can_retry and task.depth >= MAX_REPLAN_DEPTH
+            if cancelled or at_depth_limit:
                 dag.update_status(task.task_id, TaskStatus.FAILED)
+            self._record_event(
+                EventType.GATE_FAILED, task, attempt=contract.retry_attempt,
+                layer=result.layer, reason=result.feedback, status=task.status.value,
+            )
+            if cancelled:
                 return None
-            if task.retry_count < task.max_retries:
+            if can_retry:
                 # 在重新置 PENDING 之前保存快照，避免并发任务混用或修改门控结果。
                 feedback_by_task[task.task_id] = result.model_copy(deep=True)
                 dag.update_status(task.task_id, TaskStatus.PENDING)
+                self._record_event(EventType.RETRY_SCHEDULED, task, attempt=task.retry_count + 1)
                 logger.info('任务 %s 重试 %d/%d', task.task_id, task.retry_count, task.max_retries)
                 return None
-            if task.depth >= MAX_REPLAN_DEPTH:
-                dag.update_status(task.task_id, TaskStatus.FAILED)
+            if at_depth_limit:
                 logger.warning('任务 %s 重试耗尽，深度达上限', task.task_id)
                 return None
             failed = task.model_copy(deep=True)
@@ -763,9 +798,14 @@ class Orchestrator:
         # Planner 可能调用模型，在 worker 中锁外运行。原任务保持 REVIEWING 等待提交。
         try:
             replacement, leaves = self.planner.replan(failed, f'{result.layer}: {result.feedback}')
-        except Exception:  # noqa: BLE001 - 规划失败仅终止本任务
+        except Exception as exc:  # noqa: BLE001 - 规划失败仅终止本任务
             logger.exception('任务 %s 重规划失败', task.task_id)
-            self._set_status(dag, task.task_id, TaskStatus.FAILED)
+            with self._lock:
+                if task.task_id not in self._timed_out:
+                    dag.update_status(task.task_id, TaskStatus.FAILED)
+                    self._record_event(
+                        EventType.REPLAN_TRIGGERED, task, status=task.status.value, reason=str(exc),
+                    )
             return None
         return replacement, leaves
 
