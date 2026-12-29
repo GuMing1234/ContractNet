@@ -1150,6 +1150,17 @@ if steps >= deadline: 返回部分结果 + 标记 truncated
 2. **每个 tool 结果必须带对应的 `tool_call_id`**
 3. **工具报错要作为结果返回给模型**（不要抛异常），让它自己决定重试
 
+### Agent 调用追踪（W7 7.1）
+
+Agent 沿用调度器的 `goal → task.run` 层级。每次调用都带 `task_id` 和契约的 `retry_attempt`。用 `with get_tracer().span(...) as record` 包住实际调用，返回后用 `record(...)` 补充标量字段，结束行输出结果和耗时。抛异常时只记录异常类型，异常仍按原流程处理。
+
+| span | 计数口径 | 记录内容 |
+| --- | --- | --- |
+| `llm_call` | 每次 `chat()` 一条，轮次 `step` 在每次执行时从 1 开始 | `status`、`model`、`total_tokens`、`latency_ms`、`cached`。缓存或回放的 token 来自原响应，不能重复计入新消耗 |
+| `tool_call` | 每次实际调用沙箱一条。输入预读标记 `source=input`，模型发起的工具标记 `source=model` | `tool_name`、`arg_count`、`status`、`success`、`duration_ms`、`truncated`、`result_len` |
+
+离线占位路径不发起调用。权限或参数校验拦截的请求不计入沙箱执行次数。追踪不保存提示词、工具参数值和成果物正文。用 `python -X utf8 -m pytest -q -rP tests/test_agent_tracing.py` 可查看双任务并发记录。
+
 ### 失效模式
 
 | 现象                 | 根因                          | 对策                               |

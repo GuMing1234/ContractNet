@@ -12,8 +12,8 @@ from __future__ import annotations
 import contextlib
 import time
 import uuid
+from contextlib import AbstractContextManager as ContextManager
 from contextvars import ContextVar
-from typing import ContextManager
 
 
 class Tracer:
@@ -28,6 +28,9 @@ class Tracer:
         with tracer.span('planner.plan', goal=goal):
             dag = planner.plan(goal)
 
+        对于调用后才知道的字段，可用 with ... as record，在退出前调用
+        record(total_tokens=...)。结果只属于当前 span，随结束行输出。
+
         打印形如：
         [a1b2c3d4] ▶ planner.plan goal=...
         [a1b2c3d4] ◀ planner.plan 0.02s
@@ -37,15 +40,20 @@ class Tracer:
         extra = ' '.join(f'{k}={v}' for k, v in attrs.items())
         print(f'[{self.trace_id}] {indent}▶ {name} {extra}'.rstrip())
         token = self._depth.set(depth + 1)
+        results = {}
         start = time.perf_counter()
         try:
-            yield
+            yield results.update
+        except Exception as exc:
+            results.update(status='error', error_type=type(exc).__name__)
+            raise
         finally:
             self._depth.reset(token)
             cost = time.perf_counter() - start
             task_id = attrs.get('task_id')
             task_label = f' task_id={task_id}' if task_id is not None else ''
-            print(f'[{self.trace_id}] {indent}◀ {name} {cost:.3f}s{task_label}')
+            fields = ''.join(f' {k}={v}' for k, v in results.items())
+            print(f'[{self.trace_id}] {indent}◀ {name} {cost:.3f}s{fields}{task_label}')
 
     def record_metric(self, name: str, value: float, tags: dict | None = None) -> None:
         '''记录一条数值指标，供评估阶段汇总。
