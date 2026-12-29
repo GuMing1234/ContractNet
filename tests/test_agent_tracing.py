@@ -1,5 +1,7 @@
 """W7 7.1：Agent 调用追踪，离线验证实际调用、结果归属和并发层级。"""
 
+import json
+import logging
 from functools import partial
 from threading import Barrier
 from types import SimpleNamespace
@@ -27,17 +29,21 @@ from contractnet.observability import get_tracer, reset_tracer
 from contractnet.tools.sandbox import ToolSandbox
 
 
-@pytest.fixture(autouse=True)
-def fresh_trace():
+@pytest.fixture
+def calls_log(caplog):
     reset_tracer()
-    yield
+    caplog.set_level(logging.INFO, logger='contractnet.core.agent')
+    yield lambda: [
+        json.loads(msg.removeprefix('agent_call '))
+        for msg in caplog.messages if msg.startswith('agent_call ')
+    ]
     reset_tracer()
 
 
-def test_trace_covers_each_turn_and_each_actual_tool_call(capsys):
+def test_trace_covers_each_turn_and_each_actual_tool_call(capsys, calls_log, caplog):
     contract = Contract(task_id='t', description='private-prompt', retry_attempt=2)
     calls = [
-        ToolCall(id=key, name='file_read', args={'path': 'private-path'}) for key in ('x', 'y')
+        ToolCall(id=key, name='file_read', args={'path': 'private-path'}) for key in ('x\n1', 'y')
     ]
     llm = Mock()
     llm.chat.side_effect = [
@@ -53,23 +59,23 @@ def test_trace_covers_each_turn_and_each_actual_tool_call(capsys):
     agent = BaseAgent('a', 'A', ['code'], llm=llm, sandbox=sandbox, tools=['file_read'])
     assert agent.execute(contract).content == 'private-answer'
     out = capsys.readouterr().out
-    assert 'private-' not in out
-    lines = out.splitlines()
-    assert [line.split()[1:3] for line in lines] == [
-        ['▶', 'llm_call'], ['◀', 'llm_call'], ['▶', 'tool_call'], ['◀', 'tool_call'],
-        ['▶', 'tool_call'], ['◀', 'tool_call'], ['▶', 'llm_call'], ['◀', 'llm_call'],
-    ]
-    assert all('task_id=t' in line for line in lines)
-    assert all('retry_attempt=2' in line for line in lines[::2])
-    assert 'step=1' in lines[0] and 'step=2' in lines[6]
-    assert 'model=first total_tokens=7 latency_ms=42 cached=False' in lines[1]
-    assert all('tool_name=file_read source=model' in line for line in (lines[2], lines[4]))
-    assert 'status=ok success=True duration_ms=12 truncated=True' in lines[3]
-    assert 'status=error success=False duration_ms=3 truncated=False' in lines[5]
-    assert 'model=last total_tokens=0' in lines[7]
+    assert 'private-' not in out + caplog.text
+    assert len(out.splitlines()) == 8
+    assert out.count('▶ tool_call') == out.count('◀ tool_call') == 2
+    assert out.count('▶ llm_call') == out.count('◀ llm_call') == 2
+    rows = calls_log()
+    first, x, y, last = rows
+    assert all(r['task_id'] == 't' and r['retry_attempt'] == 2 for r in rows)
+    assert [r['step'] for r in rows] == [1, 1, 1, 2]
+    assert (first['model'], first['total_tokens'], first['latency_ms']) == ('first', 7, 42)
+    assert [r['tool_call_id'] for r in (x, y)] == ['x\n1', 'y']
+    assert all(r['tool_name'] == 'file_read' and r['source'] == 'model' for r in (x, y))
+    assert (x['status'], x['success'], x['duration_ms'], x['truncated']) == ('ok', True, 12, True)
+    assert (y['status'], y['success'], y['duration_ms']) == ('error', False, 3)
+    assert last['model'] == 'last' and last['total_tokens'] == 0
 
 
-def test_no_span_for_offline_or_rejected_tools(capsys):
+def test_no_span_for_offline_or_rejected_tools(capsys, calls_log):
     contract = Contract(task_id='t', description='no sandbox calls')
     BaseAgent('offline', 'A', ['code']).execute(contract)
     assert not capsys.readouterr().out
@@ -85,10 +91,10 @@ def test_no_span_for_offline_or_rejected_tools(capsys):
     sandbox.execute.assert_not_called()
     out = capsys.readouterr().out
     assert 'tool_call' not in out and out.count('▶ llm_call') == 2
-    assert 'total_tokens=None' in out
+    assert [r['total_tokens'] for r in calls_log()] == [None, None]
 
 
-def test_tool_exception_returns_to_model_and_model_exception_propagates(capsys, caplog):
+def test_tool_and_model_exceptions(capsys, caplog, calls_log):
     contract = Contract(task_id='t', description='exception')
     llm, sandbox = Mock(), Mock()
     sandbox.execute.side_effect = RuntimeError('sensitive tool detail')
@@ -100,42 +106,49 @@ def test_tool_exception_returns_to_model_and_model_exception_propagates(capsys, 
     with pytest.raises(LLMError, match='sensitive model detail'):
         agent.execute(contract)
     assert llm.chat.call_args.args[0][-1]['content'] == 'Error: sensitive tool detail'
-    next_llm = Mock()
-    next_llm.chat.return_value = LLMResponse(content='ok')
-    next_agent = BaseAgent('b', 'B', ['code'], llm=next_llm)
-    next_agent.execute(Contract(task_id='after', description='next'))
+    with get_tracer().span('after'):
+        assert get_tracer().trace_id
     out = capsys.readouterr().out
     assert 'sensitive' not in out + caplog.text
-    assert out.count('◀ tool_call') == 1 and out.count('◀ llm_call') == 3
-    assert 'status=error error_type=RuntimeError task_id=t' in out
-    assert 'status=error error_type=LLMError task_id=t' in out
-    assert f'[{get_tracer().trace_id}] ▶ llm_call task_id=after' in out
+    assert out.count('◀ tool_call') == 1 and out.count('◀ llm_call') == 2
+    assert [r['error_type'] for r in calls_log() if r['status'] == 'error'] == [
+        'RuntimeError', 'LLMError',
+    ]
+    assert f'[{get_tracer().trace_id}] ▶ after' in out
 
 
-def test_input_reads_are_traced_before_first_turn(tmp_path, capsys):
+@pytest.mark.parametrize('truncated', [False, True])
+def test_input_reads_are_traced_before_first_turn(tmp_path, calls_log, caplog, truncated):
     sandbox = ToolSandbox(tmp_path)
+    data = 'private-data' * (1000 if truncated else 1)
     sandbox.materialize_inputs([
-        Artifact(artifact_id='art_input', task_id='parent', content='private-data'),
+        Artifact(artifact_id='art_input', task_id='parent', content=data),
     ])
     contract = Contract(task_id='child', description='read', input_artifacts=['art_input'])
     llm = Mock()
     llm.chat.return_value = LLMResponse(content='ok')
     agent = BaseAgent('a', 'A', ['code'], llm=llm, sandbox=sandbox, tools=['file_read'])
-    agent.execute(contract)
-    out = capsys.readouterr().out
-    assert 'private-data' not in out
-    reads, model = out.split('▶ llm_call')
-    assert reads.count('tool_name=file_read source=input') == 2
-    assert reads.count('◀ tool_call') == 2
-    assert 'task_id=child retry_attempt=1 step=1' in model
+    if truncated:
+        with pytest.raises(ValueError, match='截断'):
+            agent.execute(contract)
+        llm.chat.assert_not_called()
+    else:
+        agent.execute(contract)
+        assert calls_log()[-1]['step'] == 1
+    manifest, body = calls_log()[:2]
+    assert 'private-data' not in caplog.text
+    assert [r['read_index'] for r in (manifest, body)] == [0, 1]
+    assert all(r['source'] == 'input' and r['tool_name'] == 'file_read' for r in (manifest, body))
+    assert body['task_id'] == 'child' and body['truncated'] is truncated
 
 
-def test_cache_and_replay_trace_reported_usage_without_extra_requests(tmp_path, capsys):
+@pytest.mark.parametrize(('total', 'expected'), [(None, 7), (0, 0), (9, 9)])
+def test_cache_and_replay_usage(tmp_path, calls_log, total, expected):
     path = tmp_path / 'chat.jsonl'
     client, offline = Mock(), Mock()
     client.chat.completions.create.return_value = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content='ok'))],
-        usage=SimpleNamespace(prompt_tokens=3, completion_tokens=4, total_tokens=7),
+        usage=SimpleNamespace(prompt_tokens=3, completion_tokens=4, total_tokens=total),
         model='served',
     )
     contract = Contract(task_id='t', description='cache')
@@ -147,13 +160,50 @@ def test_cache_and_replay_trace_reported_usage_without_extra_requests(tmp_path, 
     agent.execute(contract)
     client.chat.completions.create.assert_called_once()
     offline.chat.completions.create.assert_not_called()
-    out = capsys.readouterr().out
-    assert out.count('model=served total_tokens=7') == 3
-    assert out.count('cached=False') == 1
-    assert out.count('latency_ms=0 cached=True') == 2
+    rows = calls_log()
+    assert [r['cached'] for r in rows] == [False, True, True]
+    assert all(r['model'] == 'served' and r['total_tokens'] == expected for r in rows)
+    assert all(r['latency_ms'] == 0 for r in rows[1:])
+    assert gateway.usage_by_module['default']['total_tokens'] == expected
 
 
-def test_gate_retry_restarts_step_count_and_keeps_task_trace(tmp_path, capsys):
+@pytest.mark.parametrize('fault', ['get', 'enter', 'exit', 'log'])
+def test_trace_failure_never_repeats_work_or_masks_errors(tmp_path, monkeypatch, calls_log, fault):
+    if fault == 'log':
+        monkeypatch.setattr('contractnet.core.agent.logger.log', Mock(side_effect=OSError()))
+    elif fault == 'get':
+        monkeypatch.setattr('contractnet.core.agent.get_tracer', Mock(side_effect=OSError()))
+    else:
+        def emit(line):
+            if ('▶' if fault == 'enter' else '◀') in line:
+                raise OSError('output failed')
+
+        monkeypatch.setattr('contractnet.observability.tracer.print', emit, raising=False)
+
+    sandbox = ToolSandbox(tmp_path)
+    monkeypatch.setattr(sandbox, 'execute', Mock(wraps=sandbox.execute))
+    contract = Contract(task_id='t', description='write')
+    args = {'path': 'out.py', 'content': 'x = 7'}
+    call = ToolCall(id='write', name='file_write', args=args)
+    error = LLMError('original')
+    llm = Mock()
+    llm.chat.side_effect = [
+        LLMResponse(content='', tool_calls=[call]), LLMResponse(content='x = 7'), error,
+    ]
+    agent = BaseAgent('a', 'A', ['code'], llm=llm, sandbox=sandbox, tools=['file_write'])
+    assert agent.execute(contract).file_path == 'out.py'
+    assert (tmp_path / 'out.py').read_text(encoding='utf-8') == 'x = 7'
+    sandbox.execute.assert_called_once_with('file_write', args)
+    assert llm.chat.call_args.args[0][-1]['content'].startswith('OK')
+    with pytest.raises(LLMError) as caught:
+        agent.execute(contract)
+    assert caught.value is error and llm.chat.call_count == 3
+    if fault != 'log':
+        assert [r['status'] for r in calls_log()] == ['ok', 'ok', 'ok', 'error']
+        assert all(r['trace_error'] == 'OSError' for r in calls_log())
+
+
+def test_gate_retry_restarts_step_count_and_keeps_task_trace(tmp_path, calls_log):
     dag = TaskDAG()
     dag.add(Task(task_id='job', description='retry'))
     gate = Mock()
@@ -172,18 +222,13 @@ def test_gate_retry_restarts_step_count_and_keeps_task_trace(tmp_path, capsys):
         'a', 'A', ['code'], llm=llm, sandbox=ToolSandbox(tmp_path), tools=['list_dir'],
     ))
     assert orch.run('retry').success
-    out = capsys.readouterr().out
-    assert 'private-reason' not in out
-    starts = [line for line in out.splitlines() if '▶ llm_call' in line or '▶ tool_call' in line]
-    assert len(starts) == 4
-    assert all(line.startswith(f'[{get_tracer().trace_id}]     ▶ ') for line in starts)
-    assert 'llm_call task_id=job retry_attempt=1 step=1' in starts[0]
-    assert 'llm_call task_id=job retry_attempt=2 step=1' in starts[1]
-    assert 'tool_call task_id=job retry_attempt=2' in starts[2]
-    assert 'llm_call task_id=job retry_attempt=2 step=2' in starts[3]
+    assert 'private-reason' not in str(calls_log())
+    assert [(r['span'], r['retry_attempt'], r['step']) for r in calls_log()] == [
+        ('llm_call', 1, 1), ('llm_call', 2, 1), ('tool_call', 2, 1), ('llm_call', 2, 2),
+    ]
 
 
-def test_parallel_agent_spans_belong_to_their_own_task(tmp_path, capsys):
+def test_parallel_agent_spans_belong_to_their_own_task(tmp_path, capsys, calls_log):
     trace_id = get_tracer().trace_id
     barrier = Barrier(2, timeout=5)
     dag = TaskDAG(goal='parallel')
@@ -204,7 +249,7 @@ def test_parallel_agent_spans_belong_to_their_own_task(tmp_path, capsys):
     for name in ('code', 'test'):
         dag.add(Task(task_id=name, task_type=name, description=name))
         orch.register(BaseAgent(
-            name, name, [name], llm=Mock(chat=partial(chat, name)),
+            name, name, [name], llm=Mock(chat=partial(chat, name), model=name),
             sandbox=sandbox, tools=['list_dir'],
         ))
 
@@ -219,6 +264,8 @@ def test_parallel_agent_spans_belong_to_their_own_task(tmp_path, capsys):
     first_steps = [i for i, line in enumerate(lines) if '▶ llm_call' in line and 'step=1' in line]
     assert len(first_steps) == 2
     assert max(first_steps) < next(i for i, line in enumerate(lines) if '◀ llm_call' in line)
+    rows = calls_log()
+    assert len(rows) == 6 and all(r['trace_id'] == trace_id and r['elapsed_ms'] >= 0 for r in rows)
     for name in ('code', 'test'):
         task = [
             line for line in lines
@@ -231,5 +278,6 @@ def test_parallel_agent_spans_belong_to_their_own_task(tmp_path, capsys):
         assert [line.split()[2] for line in task[1:-1]] == [
             'llm_call', 'llm_call', 'tool_call', 'tool_call', 'llm_call', 'llm_call',
         ]
-        assert f'model={name} ' in task[2]
-        assert 'tool_name=list_dir' in task[3] and 'success=True' in task[4]
+        first, tool, last = [r for r in rows if r['task_id'] == name]
+        assert first['model'] == last['model'] == name
+        assert tool['tool_name'] == 'list_dir' and tool['success']

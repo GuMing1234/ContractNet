@@ -15,8 +15,12 @@ import logging
 import os
 import posixpath
 import re
+import time
 from abc import ABC
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
+from functools import partial
+from typing import TYPE_CHECKING, TypeVar
 
 from contractnet.core.types import Artifact, Bid, Contract, LLMResponse, ToolCall, ToolResult
 from contractnet.observability import get_tracer
@@ -32,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _INPUT_MANIFEST = 'inputs/manifest.json'
 _MAX_REASON_CHARS = 1000
+_Response = TypeVar('_Response', LLMResponse, ToolResult)
 
 _CODE_NODES = (
     ast.Import,
@@ -180,26 +185,66 @@ def _matching_write_path(
     return matches[0] if len(matches) == 1 else None
 
 
-def _execute_tool(
-    sandbox: ToolSandbox, contract: Contract, name: str, args: dict, *, source: str,
-) -> ToolResult:
-    '''只追踪实际进入沙箱的调用。预读与模型调用共用入口，不记录参数值和正文。'''
-    with get_tracer().span(
-        'tool_call', task_id=contract.task_id, retry_attempt=contract.retry_attempt,
-        tool_name=name, source=source, arg_count=len(args),
-    ) as record:
-        result = sandbox.execute(name, args)
-        record(
-            status='ok' if result.success else 'error', success=result.success,
-            duration_ms=result.duration_ms, truncated=result.truncated,
-            result_len=len(result.content),
-        )
+def _trace_call(
+    name: str, contract: Contract, invoke: Callable[[], _Response], **attrs,
+) -> _Response:
+    '''每次只执行一次业务调用。独立处理 span 开关故障，不依赖其上下文返回值。'''
+    fields = dict(task_id=contract.task_id, retry_attempt=contract.retry_attempt, **attrs)
+    trace_id = None
+    stack = ExitStack()
+    try:
+        tracer = get_tracer()
+        trace_id = tracer.trace_id
+        # 控制台按行输出，模型提供的名称和调用 ID 不能在其中插入新行。
+        labels = {k: ascii(v)[1:-1] if isinstance(v, str) and not v.isprintable() else v
+                  for k, v in fields.items()}
+        stack.enter_context(tracer.span(name, **labels))
+    except Exception as exc:
+        fields['trace_error'] = type(exc).__name__
+
+    started = time.perf_counter()
+    result = None
+    try:
+        result = invoke()
         return result
+    except Exception as exc:
+        fields.update(status='error', error_type=type(exc).__name__)
+        raise
+    finally:
+        fields['elapsed_ms'] = round((time.perf_counter() - started) * 1000, 3)
+        try:
+            stack.close()
+        except Exception as exc:
+            fields['trace_error'] = type(exc).__name__
+
+        # 原版 span 只接受开始属性。日志处理器故障也不能覆盖业务结果。
+        if isinstance(result, LLMResponse):
+            total = result.total_tokens
+            prompt, completion = result.prompt_tokens, result.completion_tokens
+            if total is None and prompt is not None and completion is not None:
+                total = prompt + completion
+            fields.update(
+                status='ok', model=result.model or fields.get('model'), total_tokens=total,
+                latency_ms=result.latency_ms, cached=result.cached,
+            )
+        elif isinstance(result, ToolResult):
+            fields.update(
+                status='ok' if result.success else 'error', success=result.success,
+                duration_ms=result.duration_ms, truncated=result.truncated,
+                result_len=len(result.content),
+            )
+        warn = 'trace_error' in fields or 'error_type' in fields
+        with suppress(Exception):
+            payload = json.dumps(dict(trace_id=trace_id, span=name, **fields))
+            logger.log(logging.WARNING if warn else logging.INFO, 'agent_call %s', payload)
 
 
-def _read_required_file(sandbox: ToolSandbox, contract: Contract, path: str) -> str:
+def _read_required_file(sandbox: ToolSandbox, contract: Contract, path: str, index: int) -> str:
     '''必需输入不完整时终止本次执行，避免把错误说明当作成果物。'''
-    result = _execute_tool(sandbox, contract, 'file_read', {'path': path}, source='input')
+    result = _trace_call(
+        'tool_call', contract, partial(sandbox.execute, 'file_read', {'path': path}),
+        tool_name='file_read', source='input', read_index=index, arg_count=1,
+    )
     if not result.success:
         raise ValueError(f'无法读取输入成果物 {path}：{result.error or result.content}')
     if result.truncated:
@@ -319,17 +364,13 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
         writes: list[ToolCall] = []
         messages = self._build_messages(contract)
         last_content = ''
+        model = getattr(self.llm, 'model', None)
 
         for step in range(1, contract.deadline_steps + 1):
-            with get_tracer().span(
-                'llm_call', task_id=contract.task_id,
-                retry_attempt=contract.retry_attempt, step=step,
-            ) as record:
-                resp = self.llm.chat(messages, tools=schemas or None)
-                record(
-                    status='ok', model=resp.model, total_tokens=resp.total_tokens,
-                    latency_ms=resp.latency_ms, cached=resp.cached,
-                )
+            resp = _trace_call(
+                'llm_call', contract, partial(self.llm.chat, messages, tools=schemas or None),
+                step=step, model=model if isinstance(model, str) else None,
+            )
             last_content = resp.content
 
             if not resp.tool_calls:
@@ -338,7 +379,7 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             messages.append(self._assistant_message(resp))
 
             for call in resp.tool_calls:
-                result = self._run_tool(call, allowed, contract)
+                result = self._run_tool(call, allowed, contract, step)
                 if call.name == result.tool_name == 'file_write' and result.success:
                     writes.append(call)
                 messages.append(
@@ -369,17 +410,17 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             raise ValueError('无法读取输入成果物，缺少 file_read 权限')
 
         ids = list(dict.fromkeys(contract.input_artifacts))
-        manifest = _read_required_file(self.sandbox, contract, _INPUT_MANIFEST)
+        manifest = _read_required_file(self.sandbox, contract, _INPUT_MANIFEST, 0)
         inputs = _input_rows(manifest, ids)
         modules = []
-        for item in inputs:
+        for index, item in enumerate(inputs, start=1):
             path = item['path']
             if item['artifact_type'] == 'code' and 'code_run' in allowed_tools:
                 name = path.removeprefix('inputs/').removesuffix('.py')
                 if not path.endswith('.py') or not name.isidentifier() or keyword.iskeyword(name):
                     raise ValueError(f'输入成果物 {path} 不是可导入的 Python 模块')
                 modules.append(f'inputs.{name}')
-            item['content'] = _read_required_file(self.sandbox, contract, path)
+            item['content'] = _read_required_file(self.sandbox, contract, path, index)
 
         prompt = (
             f'输入成果物 ID：{ids}\n'
@@ -471,7 +512,7 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
         return message
 
     def _run_tool(
-        self, call: ToolCall, allowed_tools: set[str], contract: Contract,
+        self, call: ToolCall, allowed_tools: set[str], contract: Contract, step: int,
     ) -> ToolResult:
         '''保留沙箱的成功标记，避免从工具回填文本猜测写入结果。'''
         def failure(message: str) -> ToolResult:
@@ -487,10 +528,10 @@ class BaseAgent(ABC):  # noqa: B024 - W3 先用具体类，W4 再决定是否拆
             return failure('沙箱未注入')
 
         try:
-            return _execute_tool(self.sandbox, contract, call.name, call.args, source='model')
-        except Exception as exc:  # noqa: BLE001 - 工具异常要给模型看
-            logger.warning(
-                'trace_id=%s task_id=%s 工具 %s 执行异常：%s',
-                get_tracer().trace_id, contract.task_id, call.name, type(exc).__name__,
+            return _trace_call(
+                'tool_call', contract, partial(self.sandbox.execute, call.name, call.args),
+                tool_name=call.name, source='model', step=step, tool_call_id=call.id,
+                arg_count=len(call.args),
             )
+        except Exception as exc:  # noqa: BLE001 - 工具异常要给模型看
             return failure(str(exc))
