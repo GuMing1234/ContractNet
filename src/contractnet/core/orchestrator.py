@@ -129,6 +129,19 @@ class Orchestrator:
             event_type=event_type, payload=payload,
         ))
 
+    def _record_attempt_exception(
+        self, dag: TaskDAG, task: Task, contract: Contract, layer: str, exc: Exception,
+    ) -> None:
+        with self._lock:
+            if task.task_id in self._timed_out:
+                return
+            dag.update_status(task.task_id, TaskStatus.FAILED)
+            # 执行和验收共用现有失败事件，由 layer 标明异常发生阶段。
+            self._record_event(
+                EventType.GATE_FAILED, task, attempt=contract.retry_attempt, layer=layer,
+                status=task.status.value, reason=f'{type(exc).__name__}: {exc}',
+            )
+
     def run(self, goal: str) -> RunResult:
         '''主循环：把就绪任务提交给线程池，任一完成就回收并重新派发。
 
@@ -730,9 +743,9 @@ class Orchestrator:
                 self._fail_quietly(dag, task.task_id)
                 return None
             artifact = agent.execute(contract)
-        except Exception:                  # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
+        except Exception as exc:           # noqa: BLE001 - §4.6：单任务失败不得拖垮整个 run
             logger.exception('任务 %s 执行异常，置 FAILED', task.task_id)
-            self._set_status(dag, task.task_id, TaskStatus.FAILED)
+            self._record_attempt_exception(dag, task, contract, 'execute', exc)
             return None
         finally:
             # 先恢复再释放，防止下次授标从上一次的任务目录继续派生。
@@ -751,9 +764,9 @@ class Orchestrator:
                 if checks_impact else frozenset()
             )
             result = self.quality_gate.review(artifact, contract)
-        except Exception:                  # noqa: BLE001 - §4.6：门控异常同样只影响本任务
+        except Exception as exc:           # noqa: BLE001 - §4.6：门控异常同样只影响本任务
             logger.exception('任务 %s 门控异常，置 FAILED', task.task_id)
-            self._set_status(dag, task.task_id, TaskStatus.FAILED)
+            self._record_attempt_exception(dag, task, contract, 'gate', exc)
             return None
 
         if result.passed or (checks_impact and result.layer == 'impact' and result.conflicts):

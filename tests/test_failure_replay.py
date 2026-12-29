@@ -110,3 +110,44 @@ def test_replay_failed_recovery_keeps_original_dependencies(failure):
     assert replayed['A'].replacement_leaves == []
     assert replayed['C'].depends_on == downstream.depends_on == ['A']
     assert replayed['C'].status is TaskStatus.PENDING
+
+
+@pytest.mark.parametrize(('layer', 'error', 'reason'), [
+    ('execute', RuntimeError('Agent 执行中断'), 'RuntimeError: Agent 执行中断'),
+    ('gate', ValueError('门控服务不可用'), 'ValueError: 门控服务不可用'),
+], ids=['agent-exception', 'gate-exception'])
+def test_replay_attempt_exception_restores_failed_status_and_reason(layer, error, reason):
+    reset_tracer()
+    trace_id = get_tracer().trace_id
+    original = Task(task_id='A', description='原任务', max_retries=2)
+    downstream = Task(task_id='C', description='下游', depends_on=['A'])
+    dag = TaskDAG(goal='异常回放', tasks={'A': original, 'C': downstream})
+    planner = Mock(plan=Mock(return_value=dag))
+    gate = Mock(review=Mock(return_value=QualityResult(passed=True)))
+    agent = BaseAgent('coder', 'Coder', ['code'])
+    agent.execute = Mock(wraps=agent.execute)
+    if layer == 'execute':
+        agent.execute.side_effect = error
+    else:
+        gate.review.side_effect = error
+    orch = Orchestrator(planner, Auctioneer(ScoringWeights()), gate)
+    orch.register(agent)
+
+    result = orch.run(dag.goal)
+    events = [
+        Event.model_validate_json(event.model_dump_json()) for event in orch.store.events(trace_id)
+    ]
+    replayed = replay_tasks(events, trace_id=trace_id)
+
+    assert not result.success and result.metrics['failed'] == 1
+    assert original.status is replayed['A'].status is TaskStatus.FAILED
+    assert replayed['A'].failures == [(1, reason)]
+    assert replayed['A'].retry_attempts == []
+    assert replayed['C'].status is TaskStatus.PENDING
+    assert replayed['C'].depends_on == ['A']
+    failed, = [event for event in events if event.event_type is EventType.GATE_FAILED]
+    assert failed.task_id == 'A'
+    assert failed.payload == {'status': 'failed', 'layer': layer, 'attempt': 1, 'reason': reason}
+    agent.execute.assert_called_once()
+    assert gate.review.call_count == (layer == 'gate')
+    planner.replan.assert_not_called()
