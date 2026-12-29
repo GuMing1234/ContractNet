@@ -58,8 +58,8 @@ class ToolSandbox:
     def materialize_inputs(self, artifacts: list[Artifact]) -> None:
         """把上游成果物复制到 <task>/inputs/ 并写 manifest.json。
 
-        Store 里的正本不受影响；重复 artifact_id、大小写不敏感的文件名冲突
-        和超过 max_file_write_bytes 的输入都在写入前直接报错。
+        Store 里的正本不受影响；重复 artifact_id、大小写不敏感的文件名冲突、
+        超过 max_file_write_bytes 的输入以及 manifest.json 本身都在写入前检查。
         """
         inputs_dir = self._root / "inputs"
         if inputs_dir.is_symlink():
@@ -103,6 +103,11 @@ class ToolSandbox:
                 }
             )
 
+        manifest = {"artifacts": rows}
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(manifest_bytes) > self.limits.max_file_write_bytes:
+            raise ValueError("manifest.json 超过 max_file_write_bytes 限制")
+
         try:
             inputs_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -110,11 +115,8 @@ class ToolSandbox:
 
         for relative, data in prepared:
             self._resolve_path(relative).write_bytes(data)
-        manifest = {"artifacts": rows}
         manifest_path = self._resolve_path("inputs/manifest.json")
-        manifest_path.write_bytes(
-            (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        )
+        manifest_path.write_bytes(manifest_bytes)
 
     def execute(self, tool_name: str, args: dict) -> ToolResult:
         """执行一个工具调用，返回 ToolResult。

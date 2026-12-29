@@ -360,20 +360,39 @@ def test_materialize_inputs_enforces_max_file_write_bytes(tmp_path):
 
 
 def test_materialize_inputs_allows_exact_max_file_write_bytes(tmp_path):
-    task = make(tmp_path, max_file_write_bytes=4).for_task("task_down")
+    limit = 1000
+    content = "x" * limit
+    task = make(tmp_path, max_file_write_bytes=limit).for_task("task_down")
 
     task.materialize_inputs(
         [
             Artifact(
                 artifact_id="art_ok",
                 task_id="task_up",
-                content="1234",
+                content=content,
                 artifact_type="text",
             )
         ]
     )
 
-    assert (tmp_path / "task_down" / "inputs" / "art_ok.txt").read_bytes() == b"1234"
+    assert (tmp_path / "task_down" / "inputs" / "art_ok.txt").read_bytes() == b"x" * limit
+
+
+def test_materialize_inputs_enforces_manifest_byte_limit(tmp_path):
+    task = make(tmp_path, max_file_write_bytes=100).for_task("task_down")
+
+    with pytest.raises(ValueError, match="manifest"):
+        task.materialize_inputs(
+            [
+                Artifact(
+                    artifact_id="art_manifest_cap",
+                    task_id="task_up",
+                    content="x",
+                    artifact_type="text",
+                )
+            ]
+        )
+    assert not (tmp_path / "task_down" / "inputs").exists()
 
 
 def test_tool_result_exposes_trace_fields(tmp_path):
