@@ -2174,7 +2174,10 @@ log_event(e: Event) -> None
 events(trace_id: str | None = None) -> list[Event]
 
 # ── Tracer ──
-span(name: str, **attrs) -> ContextManager
+span(name: str, **attrs) -> ContextManager[Span]   # with ... as span: span.set(key, value)
+spans(trace_id: str | None = None) -> list[Span]
+save_spans(path: str | Path, trace_id: str | None = None) -> int
+load_spans(path: str | Path, trace_id: str | None = None) -> list[Span]
 record_metric(name: str, value: float, tags: dict) -> None
 
 # ── AgentMemory ──
@@ -2222,7 +2225,7 @@ run(benchmark: BenchmarkTask, config: EvalConfig, repeat: int = 5) -> EvalResult
 | ToolSandbox      | `tools/sandbox.py`        | 可用         | 工具分发、路径越界/符号链接、超时、输出截断、写入上限已实现；权限仍由 Agent 侧过滤                                                                                                                                                                                                                                     |
 | LLMGateway       | `llm/gateway.py`          | 可用         | `complete` / `chat` 已实现；重试、超时、`.env`、缓存/回放、预算、token 归因已覆盖                                                                                                                                                                                                                                |
 | StateStore       | `memory/store.py`         | 可用         | 内存实现。CLI 注入 StateStore，Orchestrator 在回收成果物时调用 `save_artifact`（#70）。`run --out` 从 `RunResult.artifacts` 导出内容文件和 `manifest.json`（5.2）。生产路径尚未调用 `log_event`。测试见 `tests/test_store.py`、`tests/test_cli.py`。 |
-| Tracer           | `observability/tracer.py` | 可用         | `span` 已实现；`record_metric` 为桩（W8）                                                                                                                                                                                                                                                                          |
+| Tracer           | `observability/tracer.py` | 可用         | `span` 返回 `Span` 句柄（`span.set` 可在退出前补写属性），`spans` / `save_spans` / `load_spans` 可导出与读回 JSONL；`record_metric` 为桩（W8）                                                                                                                                                                       |
 | AgentMemory      | `memory/agent_memory.py`  | 最小实现可用 | `record` / `performance` / `reference` 已落地并测试；完整学习闭环（`FailurePattern` / `SuccessTemplate` / 门控回写接线）W5–W7                                                                                                                                                                               |
 | EventBus         | `core/event_bus.py`       | 可用         | 内存实现（Protocol + InMemoryEventBus + 6 个测试）；Redis 留二期                                                                                                                                                                                                                                                       |
 | BuiltinTools     | `tools/builtins.py`       | 可用         | `file_read` / `file_write` / `list_dir` / `code_run` / `test_run` 已实现；输出按上限限流读取                                                                                                                                                                                                                 |
