@@ -12,13 +12,14 @@ from __future__ import annotations
 import contextlib
 import time
 import uuid
+from contextvars import ContextVar
 from typing import ContextManager
 
 
 class Tracer:
     def __init__(self) -> None:
         self.trace_id = uuid.uuid4().hex[:8]
-        self._depth = 0
+        self._depth: ContextVar[int] = ContextVar('trace_depth', default=0)
 
     @contextlib.contextmanager
     def span(self, name: str, **attrs) -> ContextManager:
@@ -31,17 +32,20 @@ class Tracer:
         [a1b2c3d4] ▶ planner.plan goal=...
         [a1b2c3d4] ◀ planner.plan 0.02s
         '''
-        indent = '  ' * self._depth
+        depth = self._depth.get()
+        indent = '  ' * depth
         extra = ' '.join(f'{k}={v}' for k, v in attrs.items())
         print(f'[{self.trace_id}] {indent}▶ {name} {extra}'.rstrip())
-        self._depth += 1
+        token = self._depth.set(depth + 1)
         start = time.perf_counter()
         try:
             yield
         finally:
-            self._depth -= 1
+            self._depth.reset(token)
             cost = time.perf_counter() - start
-            print(f'[{self.trace_id}] {indent}◀ {name} {cost:.3f}s')
+            task_id = attrs.get('task_id')
+            task_label = f' task_id={task_id}' if task_id is not None else ''
+            print(f'[{self.trace_id}] {indent}◀ {name} {cost:.3f}s{task_label}')
 
     def record_metric(self, name: str, value: float, tags: dict | None = None) -> None:
         '''记录一条数值指标，供评估阶段汇总。

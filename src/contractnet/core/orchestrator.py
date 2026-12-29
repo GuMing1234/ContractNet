@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
@@ -128,6 +129,10 @@ class Orchestrator:
         ⚠️ 共享状态（dag / relaxed / _busy_since / _dispatched / _stalled / _inflight）
            全部走 `self._lock`；锁只包状态读写，不包 auction / execute / review。
         '''
+        with get_tracer().span('goal', goal_len=len(goal)):
+            return self._run_goal(goal)
+
+    def _run_goal(self, goal: str) -> RunResult:
         dag = self.planner.plan(goal)
         logger.info('目标已分解为 %d 个子任务', len(dag.tasks))
 
@@ -173,7 +178,11 @@ class Orchestrator:
                     break
 
                 for task in ready:
-                    future = pool.submit(self._run_one, task, dag, relaxed, feedback_by_task)
+                    # 线程池不会继承调用方上下文；每个任务独立继承本轮的根 span。
+                    task_context = copy_context()
+                    future = pool.submit(
+                        task_context.run, self._run_one, task, dag, relaxed, feedback_by_task,
+                    )
                     pending[future] = task
                     submitted_at[future] = time.monotonic()
                     with self._lock:
