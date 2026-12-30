@@ -239,3 +239,77 @@ def test_save_events_snapshot_with_concurrent_log_event(tmp_path):
     assert [e.event_id for e in loaded] == [
         e.event_id for e in all_events[:len(loaded)]
     ]
+
+def test_save_events_atomic_replace_visibility(tmp_path, monkeypatch):
+    from threading import Event as ThreadEvent
+    from threading import Thread
+
+    import contractnet.memory.store as store_module
+
+    store = StateStore()
+    old_event = Event(trace_id='trace_a', event_type=EventType.TASK_CREATED,
+                      payload={'v': 'old'})
+    store.log_event(old_event)
+    path = tmp_path / 'events.jsonl'
+    store.save_events(path)
+    old_loaded = store.load_events(path)
+
+    new_event = Event(trace_id='trace_a', event_type=EventType.GATE_PASSED,
+                      payload={'v': 'new'})
+    store.log_event(new_event)
+
+    started = ThreadEvent()
+    release = ThreadEvent()
+    real_replace = store_module.os.replace
+
+    def paused_replace(src, dst):
+        started.set()
+        assert release.wait(timeout=5)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(store_module.os, 'replace', paused_replace)
+    saved: list[int] = []
+    worker = Thread(target=lambda: saved.append(store.save_events(path)))
+    worker.start()
+    assert started.wait(timeout=5)
+
+    # 替换前：读到的仍是完整旧数据
+    assert store.load_events(path) == old_loaded
+    release.set()
+    worker.join(timeout=5)
+    assert saved == [2]
+    # 放行后：读到完整新数据；目录里不留临时文件
+    assert store.load_events(path) == [old_event, new_event]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['events.jsonl']
+
+
+def test_save_events_failure_keeps_old_file_and_cleans_temp(tmp_path, monkeypatch):
+    store = StateStore()
+    store.log_event(Event(trace_id='trace_a', event_type=EventType.TASK_CREATED,
+                          payload={'v': 'old'}))
+    path = tmp_path / 'events.jsonl'
+    store.save_events(path)
+    old_content = path.read_bytes()
+
+    store.log_event(Event(trace_id='trace_a', event_type=EventType.GATE_PASSED,
+                          payload={'v': 'new-1'}))
+    store.log_event(Event(trace_id='trace_a', event_type=EventType.GATE_FAILED,
+                          payload={'v': 'new-2'}))
+
+    calls = 0
+    real_dump = Event.model_dump_json
+
+    def fail_on_second(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError('模拟写到一半失败')
+        return real_dump(self, *args, **kwargs)
+
+    monkeypatch.setattr(Event, 'model_dump_json', fail_on_second)
+    with pytest.raises(RuntimeError, match='写到一半失败'):
+        store.save_events(path)
+
+    # 旧文件内容原样保留，临时文件已清理
+    assert path.read_bytes() == old_content
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['events.jsonl']

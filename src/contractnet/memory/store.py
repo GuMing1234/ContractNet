@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from threading import Lock
 
@@ -76,7 +78,11 @@ class StateStore:
             return [e for e in self._events if e.trace_id == trace_id]
 
     def save_events(self, path: str | Path, trace_id: str | None = None) -> int:
-        '''把有序事件覆盖写入 JSONL 文件；可按 trace_id 过滤；返回写出条数。'''
+        '''把有序事件原子写入 JSONL 文件；可按 trace_id 过滤；返回写出条数。
+
+        先在目标文件同目录写临时文件，完整写完并关闭后再 os.replace 替换；
+        序列化/写入失败时保留原文件并清理临时文件。
+        '''
         target = Path(path)
         with self._event_lock:
             selected = (
@@ -85,9 +91,17 @@ class StateStore:
                 else [e for e in self._events if e.trace_id == trace_id]
             )
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open('w', encoding='utf-8', newline='\n') as fh:
-            for event in selected:
-                fh.write(event.model_dump_json() + '\n')
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent, prefix=f'.{target.name}.', suffix='.tmp'
+        )
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
+                for event in selected:
+                    fh.write(event.model_dump_json() + '\n')
+            os.replace(tmp_name, target)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
         return len(selected)
 
     def load_events(
