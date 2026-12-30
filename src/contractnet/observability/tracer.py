@@ -11,6 +11,7 @@ W7：span 同时被记录为结构化对象（`Span`），可导出 JSONL、可�
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import tempfile
 import threading
@@ -21,6 +22,8 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 def _attr(value: object) -> object:
@@ -124,7 +127,7 @@ class Tracer:
         '''把 span 记录按 JSONL 写入（可按 trace_id 过滤），返回条数。
 
         原子写：先写到同目录临时文件，写完关闭后用 os.replace 替换目标文件；
-        中途失败时旧文件保持不变，临时文件清理掉。
+        中途失败时旧文件保持不变，临时文件清理掉（清理失败会记日志，但原异常照抛）。
         '''
         selected = self.spans(trace_id)
         target = Path(path)
@@ -142,8 +145,10 @@ class Tracer:
         except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as cleanup_exc:
+                logger.warning(
+                    'span 临时文件清理失败 %s：%s', tmp_path.name, cleanup_exc,
+                )
             raise
         return len(selected)
 
