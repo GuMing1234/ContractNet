@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from contractnet.core.types import Artifact, Event, EventType, Provenance
 from contractnet.memory.store import StateStore
 
@@ -183,3 +185,131 @@ def test_retire_artifact_unknown_or_repeated_returns_false():
     assert store.retire_artifact('art_once') is True
     assert store.retire_artifact('art_once') is False
     assert store.all_artifacts() == []
+
+def test_events_save_load_roundtrip_with_chinese_payload(tmp_path):
+    store = StateStore()
+    events = [
+        Event(trace_id='trace_a', task_id='t1', event_type=EventType.TASK_CREATED,
+              payload={'attempt': 1, 'feedback': '中文反馈'}),
+        Event(trace_id='trace_a', task_id='t1', event_type=EventType.GATE_FAILED,
+              payload={'reason': '格式错误', 'score': None}),
+        Event(trace_id='trace_b', task_id='t2', event_type=EventType.BID_RECEIVED),
+    ]
+    for e in events:
+        store.log_event(e)
+    path = tmp_path / 'trace_a' / 'events.jsonl'
+    assert store.save_events(path, trace_id='trace_a') == 2
+    loaded = store.load_events(path)
+    assert loaded == events[:2]
+
+    assert store.save_events(path) == 3          # 覆盖写，不追加
+    assert store.load_events(path) == events
+    assert store.load_events(path, trace_id='trace_b') == [events[2]]
+
+def test_load_events_corrupt_line_reports_line_number_and_keeps_store_empty(tmp_path):
+    path = tmp_path / 'events.jsonl'
+    path.write_text('{not-json}\n', encoding='utf-8')
+    store = StateStore()
+    with pytest.raises(ValueError, match='第 1 行'):
+        store.load_events(path)
+    assert store.events() == []
+
+def test_save_events_snapshot_with_concurrent_log_event(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = StateStore()
+    for i in range(50):
+        store.log_event(Event(trace_id='trace_a', event_type=EventType.TASK_CREATED,
+                              payload={'i': i}))
+    path = tmp_path / 'events.jsonl'
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(store.log_event, Event(
+                trace_id='trace_a', event_type=EventType.TASK_AWARDED, payload={'n': i}))
+            for i in range(50)
+        ]
+        saved = pool.submit(store.save_events, path).result()
+        for f in futures:
+            f.result()
+    all_events = store.events('trace_a')
+    loaded = store.load_events(path)
+    assert len(all_events) == 100
+    assert len(loaded) == saved
+    assert len(loaded) >= 50
+    assert [e.event_id for e in loaded] == [
+        e.event_id for e in all_events[:len(loaded)]
+    ]
+
+def test_save_events_atomic_replace_visibility(tmp_path, monkeypatch):
+    from threading import Event as ThreadEvent
+    from threading import Thread
+
+    import contractnet.memory.store as store_module
+
+    store = StateStore()
+    old_event = Event(trace_id='trace_a', event_type=EventType.TASK_CREATED,
+                      payload={'v': 'old'})
+    store.log_event(old_event)
+    path = tmp_path / 'events.jsonl'
+    store.save_events(path)
+    old_loaded = store.load_events(path)
+
+    new_event = Event(trace_id='trace_a', event_type=EventType.GATE_PASSED,
+                      payload={'v': 'new'})
+    store.log_event(new_event)
+
+    started = ThreadEvent()
+    release = ThreadEvent()
+    real_replace = store_module.os.replace
+
+    def paused_replace(src, dst):
+        started.set()
+        assert release.wait(timeout=5)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(store_module.os, 'replace', paused_replace)
+    saved: list[int] = []
+    worker = Thread(target=lambda: saved.append(store.save_events(path)))
+    worker.start()
+    assert started.wait(timeout=5)
+
+    # 替换前：读到的仍是完整旧数据
+    assert store.load_events(path) == old_loaded
+    release.set()
+    worker.join(timeout=5)
+    assert saved == [2]
+    # 放行后：读到完整新数据；目录里不留临时文件
+    assert store.load_events(path) == [old_event, new_event]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['events.jsonl']
+
+
+def test_save_events_failure_keeps_old_file_and_cleans_temp(tmp_path, monkeypatch):
+    store = StateStore()
+    store.log_event(Event(trace_id='trace_a', event_type=EventType.TASK_CREATED,
+                          payload={'v': 'old'}))
+    path = tmp_path / 'events.jsonl'
+    store.save_events(path)
+    old_content = path.read_bytes()
+
+    store.log_event(Event(trace_id='trace_a', event_type=EventType.GATE_PASSED,
+                          payload={'v': 'new-1'}))
+    store.log_event(Event(trace_id='trace_a', event_type=EventType.GATE_FAILED,
+                          payload={'v': 'new-2'}))
+
+    calls = 0
+    real_dump = Event.model_dump_json
+
+    def fail_on_second(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError('模拟写到一半失败')
+        return real_dump(self, *args, **kwargs)
+
+    monkeypatch.setattr(Event, 'model_dump_json', fail_on_second)
+    with pytest.raises(RuntimeError, match='写到一半失败'):
+        store.save_events(path)
+
+    # 旧文件内容原样保留，临时文件已清理
+    assert path.read_bytes() == old_content
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['events.jsonl']
