@@ -11,13 +11,15 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 
 from contractnet.core.artifact_files import materialize_inputs
 from contractnet.core.auctioneer import RELAX_FACTOR
+from contractnet.core.conflict import compare_semantic_impact
 from contractnet.core.quality_gate import QualityGate
 from contractnet.core.types import (
     ALLOWED_TRANSITIONS,
@@ -33,12 +35,14 @@ from contractnet.core.types import (
     NoBidReason,
     Provenance,
     QualityResult,
+    Resolution,
     RunResult,
     SystemStatus,
     Task,
     TaskDAG,
     TaskStatus,
 )
+from contractnet.llm.gateway import LLMGateway
 from contractnet.memory.store import StateStore
 from contractnet.observability import get_tracer
 
@@ -56,10 +60,13 @@ class _ImpactCandidate:
     contract: Contract
     baseline_ids: frozenset[str]
     review: QualityResult
+    semantic_checked_ids: frozenset[str] = frozenset()
+    semantic_comparisons: tuple[tuple[Conflict, Resolution], ...] = ()
 
 
 # 主循环持锁提交归档和拓扑变更，超时后的迟到结果不会改图。
 _TaskResult = Artifact | _ImpactCandidate | tuple[TaskDAG, list[str]] | None
+_SemanticRecheck = tuple[_ImpactCandidate, list[Artifact], LLMGateway]
 
 # 无人应标时的退避（§4.2）：本轮一个都没派发就睡一下。
 # 没有它，PENDING 任务会在下一轮被立刻重拍，把主循环变成空转、把轮次额度烧光。
@@ -179,6 +186,15 @@ class Orchestrator:
         pool = ThreadPoolExecutor(max_workers=self.max_concurrent)
         pending: dict[Future, Task] = {}
         submitted_at: dict[Future, float] = {}
+
+        def submit(task: Task, work: Callable[..., _TaskResult], *args, started_at: float) -> None:
+            # 任务与归档复核都由 worker 独立继承本轮的根 span。
+            future = pool.submit(copy_context().run, work, *args)
+            pending[future] = task
+            submitted_at[future] = started_at
+            with self._lock:
+                self._inflight.add(task.task_id)
+
         try:
             while True:
                 if self._cancel_event.is_set():
@@ -204,21 +220,16 @@ class Orchestrator:
                     break
 
                 for task in ready:
-                    # 线程池不会继承调用方上下文；每个任务独立继承本轮的根 span。
-                    task_context = copy_context()
-                    future = pool.submit(
-                        task_context.run, self._run_one, task, dag, relaxed, feedback_by_task,
+                    submit(
+                        task, self._run_one, task, dag, relaxed, feedback_by_task,
+                        started_at=time.monotonic(),
                     )
-                    pending[future] = task
-                    submitted_at[future] = time.monotonic()
-                    with self._lock:
-                        self._inflight.add(task.task_id)
 
                 if pending:
                     done, _ = wait(pending, timeout=self._task_timeout, return_when=FIRST_COMPLETED)
                     for future in done:
                         task = pending.pop(future)
-                        submitted_at.pop(future, None)
+                        started_at = submitted_at.pop(future)
                         with self._lock:
                             self._inflight.discard(task.task_id)
                         try:
@@ -229,7 +240,11 @@ class Orchestrator:
                             logger.exception('任务 %s 的线程异常退出', task.task_id)
                             self._fail_quietly(dag, task.task_id)
                             continue
-                        self._collect_result(dag, task, outcome, produced, feedback_by_task)
+                        recheck = self._collect_result(
+                            dag, task, outcome, produced, feedback_by_task, allow_recheck=True,
+                        )
+                        if recheck is not None:
+                            submit(task, self._review_semantics, *recheck, started_at=started_at)
                     self._sweep_timeouts(dag, pending, submitted_at)
 
                 with self._lock:
@@ -292,8 +307,8 @@ class Orchestrator:
 
     def _collect_result(
         self, dag: TaskDAG, task: Task, outcome: _TaskResult, produced: list[Artifact],
-        feedback_by_task: dict[str, QualityResult] | None = None,
-    ) -> None:
+        feedback_by_task: dict[str, QualityResult] | None = None, *, allow_recheck: bool = False,
+    ) -> _SemanticRecheck | None:
         if outcome is None:
             return
         with self._lock:
@@ -302,30 +317,60 @@ class Orchestrator:
             if self._cancel_event.is_set() or task.task_id in self._timed_out:
                 dag.update_status(task.task_id, TaskStatus.FAILED)
                 return
+            superseded: list[tuple[Artifact, Conflict]] = []
             if isinstance(outcome, _ImpactCandidate):
                 try:
-                    conflicts = self._check_before_archive(task, outcome)
+                    committed = {item.artifact_id: item for item in self.store.all_artifacts()}
+                    conflicts = self._check_before_archive(task, outcome, committed)
                     if conflicts:
                         self._reject_impact(dag, task, outcome, conflicts, feedback_by_task)
                         return
-                except Exception:
+                    if self.conflict_resolver is not None:
+                        judge = self.quality_gate._independent_judge()
+                        peers = [item for key, item in committed.items()
+                                 if key not in outcome.semantic_checked_ids]
+                        if judge is not None and peers:
+                            if not allow_recheck:
+                                raise ValueError('调度即将退出，语义复核未完成')
+                            return outcome, peers, judge
+                    conflicts, superseded = self._evaluate_archive_comparisons(
+                        dag, task, outcome, committed,
+                    )
+                    if conflicts:
+                        self._reject_impact(dag, task, outcome, conflicts, feedback_by_task)
+                        return
+                except Exception as exc:
                     logger.exception('任务 %s 的归档前影响复核失败', task.task_id)
                     dag.update_status(task.task_id, TaskStatus.FAILED)
+                    self._record_event(
+                        EventType.GATE_FAILED, task, attempt=outcome.contract.retry_attempt,
+                        layer='impact', reason=str(exc), status=task.status.value,
+                    )
                     return
                 outcome = outcome.artifact
 
             if isinstance(outcome, Artifact):
                 try:
-                    if not self._archive(dag, task, outcome):
+                    if not self._archive(dag, task, outcome, [item for item, _ in superseded]):
                         return
-                except Exception:  # noqa: BLE001 - 归档失败只阻断本任务及其下游
+                except Exception as exc:  # noqa: BLE001 - 归档失败只阻断本任务及其下游
                     logger.exception('任务 %s 的成果物归档失败', task.task_id)
                     dag.update_status(task.task_id, TaskStatus.FAILED)
+                    self._record_event(
+                        EventType.GATE_FAILED, task, attempt=task.retry_count + 1,
+                        layer='archive', reason=str(exc), status=task.status.value,
+                    )
                     return
                 task.output_artifact_id = outcome.artifact_id
                 dag.update_status(task.task_id, TaskStatus.DONE)
                 self._serialized_inputs.pop(task.task_id, None)
                 produced.append(outcome)
+                for peer, conflict in superseded:
+                    self._record_event(
+                        EventType.CONFLICT_RESOLVED, task, conflict_id=conflict.conflict_id,
+                        preferred_artifact_id=outcome.artifact_id,
+                        discard_artifact_ids=[peer.artifact_id],
+                    )
                 self._record_event(
                     EventType.GATE_PASSED, task, artifact_id=outcome.artifact_id,
                     input_artifacts=task.input_artifacts.copy(),
@@ -617,7 +662,9 @@ class Orchestrator:
             inputs.append(artifact)
         return inputs
 
-    def _archive(self, dag: TaskDAG, task: Task, artifact: Artifact) -> bool:
+    def _archive(
+        self, dag: TaskDAG, task: Task, artifact: Artifact, superseded: list[Artifact],
+    ) -> bool:
         '''在主循环放行下游前复核来源，写入有效产物，补全反向消费记录。'''
         if not artifact.provenance or artifact.task_id != task.task_id or not artifact.artifact_id:
             raise ValueError('成果物缺少 ID 或来源信息不匹配')
@@ -633,11 +680,17 @@ class Orchestrator:
             saved_id = self.store.save_artifact(artifact)
             if saved_id != artifact.artifact_id or self.store.get_artifact(saved_id) is None:
                 raise ValueError(f'成果物 {artifact.artifact_id} 写入后不可用')
+            for peer in superseded:
+                if not self.store.retire_artifact(peer.artifact_id):
+                    raise ValueError(f'无法退役语义冲突成果物 {peer.artifact_id}')
             if self._cancel_event.is_set():
                 raise CancelledError('归档期间任务被取消')
         except Exception:
             # 存储端可能已经写入后才报告失败，撤销本次写入的可见性。
             self.store.retire_artifact(artifact.artifact_id)
+            for peer in superseded:
+                if self.store.get_artifact(peer.artifact_id) is None:
+                    self.store.save_artifact(peer)
             raise
         for parent in parents:
             if parent.provenance is not None:
@@ -832,11 +885,23 @@ class Orchestrator:
         return replacement, leaves
 
     # ──────────────────────────────────────────
+    @staticmethod
+    def _review_semantics(
+        candidate: _ImpactCandidate, peers: list[Artifact], judge: LLMGateway,
+    ) -> _ImpactCandidate:
+        with get_tracer().span('impact.archive', task_id=candidate.artifact.task_id):
+            compared = compare_semantic_impact(candidate.artifact, peers, judge=judge)
+        checked_ids = candidate.semantic_checked_ids.union(peer.artifact_id for peer in peers)
+        return replace(
+            candidate,
+            semantic_checked_ids=checked_ids,
+            semantic_comparisons=candidate.semantic_comparisons + tuple(compared),
+        )
+
     def _check_before_archive(
-        self, task: Task, candidate: _ImpactCandidate,
+        self, task: Task, candidate: _ImpactCandidate, committed: dict[str, Artifact],
     ) -> list[Conflict]:
         """主循环持锁复核新入库的产物。这里只运行确定性影响检查。"""
-        committed = {item.artifact_id: item for item in self.store.all_artifacts()}
         new_artifacts = [item for key, item in committed.items() if key not in candidate.baseline_ids]
         conflicts = list(candidate.review.conflicts)
         if new_artifacts:
@@ -862,14 +927,59 @@ class Orchestrator:
             blockers.setdefault(key, conflict)
         return list(blockers.values())
 
+    def _evaluate_archive_comparisons(
+        self, dag: TaskDAG, task: Task, candidate: _ImpactCandidate, committed: dict[str, Artifact],
+    ) -> tuple[list[Conflict], list[tuple[Artifact, Conflict]]]:
+        blockers = []
+        superseded = []
+        for conflict, resolution in candidate.semantic_comparisons:
+            peer_id, _ = conflict.artifact_ids  # 共享检测按「已入库、候选」顺序返回。
+            peer = committed.get(peer_id)
+            if peer is None:
+                continue
+            self._record_event(
+                EventType.CONFLICT_DETECTED, task, conflict_id=conflict.conflict_id,
+                artifact_ids=conflict.artifact_ids.copy(), reason=conflict.description,
+            )
+            preferred = resolution.preferred_artifact_id
+            if preferred == peer_id:
+                self._record_event(
+                    EventType.CONFLICT_RESOLVED, task, conflict_id=conflict.conflict_id,
+                    preferred_artifact_id=peer_id, discard_artifact_ids=[],
+                )
+            if preferred == candidate.artifact.artifact_id:
+                producer = dag.tasks.get(peer.task_id)
+                # DONE 保留历史。若还有消费者，必须先处理依赖，不能直接退役旧产物。
+                if (producer is not None and producer.status is TaskStatus.DONE
+                        and producer.output_artifact_id == peer_id
+                        and not (peer.provenance and peer.provenance.consumed_by)
+                        and not any(
+                            peer_id in item.input_artifacts or peer.task_id in item.depends_on
+                            for item in dag.tasks.values()
+                        )):
+                    superseded.append((peer, conflict))
+                    continue
+                conflict = conflict.model_copy(update={
+                    'description': f'{conflict.description}。无法安全退役 {peer_id}，保留冲突。',
+                })
+            blockers.append(conflict)
+        return blockers, superseded
+
     def _reject_impact(
         self, dag: TaskDAG, task: Task, candidate: _ImpactCandidate, conflicts: list[Conflict],
         feedback_by_task: dict[str, QualityResult] | None,
     ) -> None:
         task.retry_count += 1
-        logger.warning('任务 %s 归档前影响校验拒绝：%s',
-                       task.task_id, '；'.join(item.description for item in conflicts))
-        if feedback_by_task is None or task.retry_count >= task.max_retries or self._cancel_event.is_set():
+        message = '\n'.join(item.description for item in conflicts)
+        logger.warning('任务 %s 归档前影响校验拒绝：%s', task.task_id, message)
+        retry = (feedback_by_task is not None and task.retry_count < task.max_retries
+                 and not self._cancel_event.is_set())
+        next_status = TaskStatus.PENDING if retry else TaskStatus.FAILED
+        self._record_event(
+            EventType.GATE_FAILED, task, attempt=candidate.contract.retry_attempt,
+            layer='impact', reason=message, status=next_status.value,
+        )
+        if next_status is TaskStatus.FAILED or feedback_by_task is None:
             dag.update_status(task.task_id, TaskStatus.FAILED)
             return
 
@@ -899,7 +1009,6 @@ class Orchestrator:
                 for key, depth in depths.items():
                     dag.tasks[key].depth = depth
 
-        message = '\n'.join(item.description for item in conflicts)
         details = [item for item in candidate.review.details if item.layer != 'impact']
         details.append(LayerResult(layer='impact', passed=False, message=message))
         feedback_by_task[task.task_id] = QualityResult(
@@ -907,6 +1016,7 @@ class Orchestrator:
             feedback=message, details=details, conflicts=conflicts,
         )
         dag.update_status(task.task_id, TaskStatus.PENDING)
+        self._record_event(EventType.RETRY_SCHEDULED, task, attempt=task.retry_count + 1)
 
     @staticmethod
     def _make_contract(

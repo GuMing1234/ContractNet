@@ -11,6 +11,7 @@ import json
 import math
 import posixpath
 import re
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from contractnet.core.types import (
@@ -341,26 +342,7 @@ class ConflictResolver:
                 entry = _IMPACT_EVIDENCE.get(cid)
                 if entry is not None:
                     arts, failed = entry
-            if failed or arts is None or len(arts) != 2:
-                return Resolution(conflict_id=cid, strategy='compare')
-            q1, q2 = arts[0].quality, arts[1].quality
-
-            def valid_score(q) -> bool:
-                return (
-                    isinstance(q, (int, float))
-                    and not isinstance(q, bool)
-                    and math.isfinite(q)
-                )
-
-            if not (valid_score(q1) and valid_score(q2)) or q1 == q2:
-                return Resolution(conflict_id=cid, strategy='compare')
-            winner, loser = (arts[0], arts[1]) if q1 > q2 else (arts[1], arts[0])
-            return Resolution(
-                conflict_id=cid,
-                strategy='compare',
-                preferred_artifact_id=winner.artifact_id,
-                discard_artifact_ids=[loser.artifact_id],
-            )
+            return _compare_semantic(cid, arts, failed)
         raise NotImplementedError(f'冲突类型的消解待补：{ctype.value}')
 
     @staticmethod
@@ -565,6 +547,36 @@ class ConflictResolver:
         )
 
 
+def _compare_semantic(cid: str, arts: list[Artifact] | None, failed: bool) -> Resolution:
+    def valid_score(score) -> bool:
+        if not isinstance(score, (int, float)) or isinstance(score, bool):
+            return False
+        return math.isfinite(score)
+
+    if failed or arts is None or len(arts) != 2:
+        return Resolution(conflict_id=cid, strategy='compare')
+    q1, q2 = arts[0].quality, arts[1].quality
+    if not (valid_score(q1) and valid_score(q2)) or q1 == q2:
+        return Resolution(conflict_id=cid, strategy='compare')
+    winner, loser = (arts[0], arts[1]) if q1 > q2 else (arts[1], arts[0])
+    return Resolution(
+        conflict_id=cid,
+        strategy='compare',
+        preferred_artifact_id=winner.artifact_id,
+        discard_artifact_ids=[loser.artifact_id],
+    )
+
+
+def compare_semantic_impact(
+    candidate: Artifact, committed: list[Artifact], *, judge: LLMGateway,
+) -> list[tuple[Conflict, Resolution]]:
+    '''为一次归档复核生成语义判定，裁判证据随本次调用释放。'''
+    return [
+        (conflict, _compare_semantic(conflict.conflict_id, pair, failed))
+        for conflict, pair, failed in _semantic_impact(candidate, committed, judge)
+    ]
+
+
 def detect_impact(
     candidate: Artifact,
     committed: list[Artifact],
@@ -652,20 +664,24 @@ def detect_impact(
 
     # 3. 语义矛盾抽样（20%，至少 1 对；无 judge 时只做确定性检测）
     if judge is not None:
-        pairs = [(candidate, c) for c in others if _comparable(candidate, c)]
-        for x, y in _sample_pairs(pairs, SEMANTIC_SAMPLE_RATE):
-            blocking, reason, failed = _judge_contradiction(x, y, judge)
-            if not blocking:
-                continue
-            conflict = Conflict(
-                conflict_type=ConflictType.SEMANTIC_CONTRADICTION,
-                task_ids=[y.task_id, candidate.task_id],
-                artifact_ids=[y.artifact_id, candidate.artifact_id],
-                description=(
-                    f'语义矛盾：{y.artifact_id} 与 {candidate.artifact_id}（{reason}）'
-                ),
-            )
-            # 顺序与 conflict.artifact_ids 对齐：[已入库 y, 候选 x]
-            _IMPACT_EVIDENCE[conflict.conflict_id] = ([y, x], failed)
+        for conflict, pair, failed in _semantic_impact(candidate, others, judge):
+            _IMPACT_EVIDENCE[conflict.conflict_id] = (pair, failed)
             out.append(conflict)
     return out
+
+
+def _semantic_impact(
+    candidate: Artifact, committed: list[Artifact], judge: LLMGateway,
+) -> Iterator[tuple[Conflict, list[Artifact], bool]]:
+    pairs = [(candidate, peer) for peer in committed if _comparable(candidate, peer)]
+    for incoming, archived in _sample_pairs(pairs, SEMANTIC_SAMPLE_RATE):
+        blocking, reason, failed = _judge_contradiction(incoming, archived, judge)
+        if blocking:
+            conflict = Conflict(
+                conflict_type=ConflictType.SEMANTIC_CONTRADICTION,
+                task_ids=[archived.task_id, incoming.task_id],
+                artifact_ids=[archived.artifact_id, incoming.artifact_id],
+                description=f'语义矛盾：{archived.artifact_id} 与 {incoming.artifact_id}（{reason}）',
+            )
+            # 顺序与 conflict.artifact_ids 对齐：已入库在前，候选在后。
+            yield conflict, [archived, incoming], failed
