@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from pathlib import Path
 
 import pytest
 
+import contractnet.observability.tracer as tracer_module
 from contractnet.observability import (
     Span,
     get_spans,
@@ -38,20 +40,20 @@ def test_span_handle_set_writes_final_attributes_without_changing_console(capsys
     assert record.duration_ms >= 0
 
 
-def test_span_set_accepts_none_and_coerces_complex_values():
+def test_span_set_accepts_none_and_keeps_nested_values():
     reset_tracer()
     tracer = get_tracer()
 
     with tracer.span('auction.bid', agent_id='a') as span:
         span.set('score', 0.75)
-        span.set('winner', None)      # winner 为 None 也可以 set
-        span.set('note', {'x': 1})    # 非基本类型转成 str，保证可落盘
+        span.set('winner', None)                          # winner 为 None 也可以 set
+        span.set('note', {'x': 1, 'tags': ['a', 'b']})    # 嵌套 dict / list 保留
 
     (record,) = tracer.spans()
     assert record.attributes['agent_id'] == 'a'
     assert record.attributes['score'] == 0.75
     assert record.attributes['winner'] is None
-    assert record.attributes['note'] == "{'x': 1}"
+    assert record.attributes['note'] == {'x': 1, 'tags': ['a', 'b']}
 
 
 def test_nested_span_has_parent_id_and_siblings_share_it():
@@ -150,3 +152,109 @@ def test_reset_tracer_starts_a_fresh_span_list():
 
     reset_tracer()
     assert get_spans() == []
+
+
+# ──────────────────────────────────────────────
+# 原子替换（#130 复审要求）
+# ──────────────────────────────────────────────
+def test_save_spans_replaces_atomically_and_old_file_stays_until_replace(tmp_path, monkeypatch):
+    reset_tracer()
+    tracer = get_tracer()
+    with tracer.span('first'):
+        pass
+    path = tmp_path / 'spans.jsonl'
+    tracer.save_spans(path)
+    old_text = path.read_text(encoding='utf-8')
+    with tracer.span('second'):
+        pass
+
+    seen = {}
+    real_replace = tracer_module.os.replace
+
+    def spy_replace(src, dst):
+        # 替换发生的那一刻，旧文件必须仍是完整的旧内容
+        seen['old'] = Path(dst).read_text(encoding='utf-8')
+        seen['src'] = Path(src)
+        seen['dst'] = Path(dst)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(tracer_module.os, 'replace', spy_replace)
+
+    assert tracer.save_spans(path) == 2
+
+    assert seen['old'] == old_text, '替换前旧文件必须完整可读'
+    assert seen['src'].parent == seen['dst'].parent, '临时文件必须与目标同目录'
+    assert [span.name for span in load_spans(path)] == ['first', 'second']
+    assert not seen['src'].exists(), '替换成功后临时文件不应残留'
+
+
+def test_save_spans_write_failure_keeps_old_file_and_cleans_temp(tmp_path, monkeypatch):
+    reset_tracer()
+    tracer = get_tracer()
+    with tracer.span('one'):
+        pass
+    path = tmp_path / 'spans.jsonl'
+    tracer.save_spans(path)
+    old_text = path.read_text(encoding='utf-8')
+    with tracer.span('two'):
+        pass
+
+    real_dump = Span.model_dump_json
+    calls = {'n': 0}
+
+    def flaky_dump(self, *args, **kwargs):
+        calls['n'] += 1
+        if calls['n'] == 2:          # 写到第二条时失败
+            raise OSError('disk full')
+        return real_dump(self, *args, **kwargs)
+
+    monkeypatch.setattr(Span, 'model_dump_json', flaky_dump)
+
+    with pytest.raises(OSError, match='disk full'):
+        tracer.save_spans(path)
+
+    assert path.read_text(encoding='utf-8') == old_text, '写入失败时旧文件必须完好'
+    assert [span.name for span in load_spans(path)] == ['one']
+    assert [entry.name for entry in tmp_path.iterdir()] == ['spans.jsonl'], (
+        '写入失败后临时文件必须已清理'
+    )
+
+
+# ──────────────────────────────────────────────
+# 退出快照 / 返回值隔离（#130 复审要求）
+# ──────────────────────────────────────────────
+def test_exited_span_handle_and_spans_copies_do_not_change_history(tmp_path):
+    reset_tracer()
+    tracer = get_tracer()
+    nested = {'nested': [1, 2], 'inner': {'k': 'v'}}
+
+    with tracer.span('auction.round', candidates=2) as span:
+        span.set('winner', 'coder')
+        span.set('meta', nested)
+
+    expected = {
+        'candidates': 2,
+        'winner': 'coder',
+        'meta': {'nested': [1, 2], 'inner': {'k': 'v'}},
+    }
+    assert tracer.spans()[0].attributes == expected
+
+    # 1) 改退出后的句柄（含嵌套属性），历史记录不变
+    span.set('winner', 'changed')
+    span.attributes['candidates'] = 99
+    span.attributes['meta']['nested'].append(3)
+    span.attributes['meta']['inner']['k'] = 'changed'
+    assert tracer.spans()[0].attributes == expected
+
+    # 2) 改 spans() 返回的记录（含嵌套属性），内部历史不变
+    copy = tracer.spans()[0]
+    copy.attributes['winner'] = 'changed-again'
+    copy.attributes['meta']['nested'].append(4)
+    copy.attributes['meta']['inner']['k'] = 'mutated'
+    assert tracer.spans()[0].attributes == expected
+
+    # 3) 导出再读回，仍是退出时的值
+    path = tmp_path / 'spans.jsonl'
+    tracer.save_spans(path)
+    loaded = load_spans(path)
+    assert loaded[0].attributes == expected

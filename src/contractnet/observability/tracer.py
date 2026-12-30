@@ -11,6 +11,8 @@ W7：span 同时被记录为结构化对象（`Span`），可导出 JSONL、可�
 from __future__ import annotations
 
 import contextlib
+import os
+import tempfile
 import threading
 import time
 import uuid
@@ -21,10 +23,18 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 
-def _attr(value: object) -> str | int | float | bool | None:
-    '''span 属性只保留基本类型，复杂对象转成 str，避免落盘时序列化失败。'''
+def _attr(value: object) -> object:
+    '''span 属性只保留可落盘的类型。
+
+    基本类型原样保留；dict / list / tuple / set 递归清理（支持嵌套属性）；
+    其他对象转成 str，避免落盘时序列化失败。
+    '''
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, dict):
+        return {str(key): _attr(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_attr(item) for item in value]
     return str(value)
 
 
@@ -93,28 +103,48 @@ class Tracer:
             self._stack.reset(stack_token)
             cost = time.perf_counter() - start
             span.duration_ms = cost * 1000
+            # 退出时存独立快照：之后调用方再改句柄（含嵌套属性）不会改到历史记录。
+            snapshot = span.model_copy(deep=True)
             with self._lock:
-                self._spans.append(span)
+                self._spans.append(snapshot)
             task_id = attrs.get('task_id')
             task_label = f' task_id={task_id}' if task_id is not None else ''
             print(f'[{self.trace_id}] {indent}◀ {name} {cost:.3f}s{task_label}')
 
     def spans(self, trace_id: str | None = None) -> list[Span]:
-        '''按退出顺序返回已结束的 span 记录（副本）；可按 trace_id 过滤。'''
+        '''按退出顺序返回已结束的 span 记录（独立副本，可按 trace_id 过滤）。'''
         with self._lock:
             selected = list(self._spans)
         if trace_id is not None:
-            return [span for span in selected if span.trace_id == trace_id]
-        return selected
+            selected = [span for span in selected if span.trace_id == trace_id]
+        # 返回独立快照：调用方修改返回值（含嵌套属性）不会污染内部历史。
+        return [span.model_copy(deep=True) for span in selected]
 
     def save_spans(self, path: str | Path, trace_id: str | None = None) -> int:
-        '''把 span 记录按 JSONL 覆盖写入（可按 trace_id 过滤），返回条数。'''
+        '''把 span 记录按 JSONL 写入（可按 trace_id 过滤），返回条数。
+
+        原子写：先写到同目录临时文件，写完关闭后用 os.replace 替换目标文件；
+        中途失败时旧文件保持不变，临时文件清理掉。
+        '''
         selected = self.spans(trace_id)
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open('w', encoding='utf-8', newline='\n') as fh:
-            for span in selected:
-                fh.write(span.model_dump_json() + '\n')
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent, prefix=f'.{target.name}.', suffix='.tmp',
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with tmp_path.open('w', encoding='utf-8', newline='\n') as fh:
+                for span in selected:
+                    fh.write(span.model_dump_json() + '\n')
+            os.replace(tmp_path, target)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return len(selected)
 
     @staticmethod

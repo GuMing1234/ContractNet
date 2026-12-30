@@ -42,6 +42,9 @@ load_spans(path, trace_id)              # 读回 list[Span]，不写回内存
 每条 span 记录：`trace_id` / `span_id` / `parent_span_id` / `name` / `attributes` /
 `started_at` / `duration_ms`。
 
+两条约定：`save_spans` 先写同目录临时文件、关闭后再 `os.replace` 原子替换，写失败保留旧文件并清理临时文件；
+span 退出时保存独立快照，`spans()` 返回的也是独立副本（含嵌套属性），之后再改句柄或返回值不会污染历史记录。
+
 ---
 
 ## 二、接线清单（5 个必打模块）
