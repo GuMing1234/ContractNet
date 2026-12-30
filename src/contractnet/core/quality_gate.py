@@ -272,23 +272,27 @@ class QualityGate:
             return f'请补齐契约要求的文本片段：{"、".join(missing)}。'
         return None
 
+    def _independent_judge(self) -> LLMGateway | None:
+        judge = self.judge
+        execution_model = os.getenv('CONTRACTNET_MODEL')
+        if execution_model and getattr(judge, 'model', None) == execution_model:
+            return None
+        return judge
+
     # L2 语义校验
     def _check_semantic(self, artifact: Artifact, contract: Contract) -> LayerResult:
         '''L2 调用裁判网关，根据 JSON 回包作出判定。'''
 
-        judge = self.judge
-
         # 无裁判
-        if judge is None:
+        if self.judge is None:
             return LayerResult(
                 layer = 'semantic',
                 passed = True, 
                 message = '裁判未启用')
 
-        execution_model = os.getenv('CONTRACTNET_MODEL')
-
         # W3 同模型配置下跳过语义校验，保留未评分状态。
-        if execution_model and getattr(judge, 'model', None) == execution_model:
+        judge = self._independent_judge()
+        if judge is None:
             return LayerResult(
                 layer='semantic',
                 passed=True,
