@@ -39,6 +39,7 @@ python -X utf8 -m contractnet.cli run "写一个 hello world"
 
 指定 `--out <目录>` 后，每次运行会生成独立的 `<目录>/<trace_id>/`，编号与终端日志一致。
 打开其中的 `manifest.json` 可以查看运行是否成功，以及每个任务的文件名、成果物 ID、类型和质量分。
+同目录的 `events.jsonl` 保存有序调度事件，`spans.jsonl` 保存阶段耗时和父子层级，两份文件使用同一 `trace_id`。
 即使部分任务失败，仍会保存已返回的成果物。省略 `--out` 时不导出文件。
 
 ---

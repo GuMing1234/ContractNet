@@ -14,6 +14,8 @@ from click.testing import CliRunner
 
 from contractnet import cli
 from contractnet.core.types import Artifact, RunResult
+from contractnet.memory.store import StateStore
+from contractnet.observability import Tracer
 
 
 class FakeGateway:
@@ -166,6 +168,10 @@ def test_out_creates_a_directory_per_trace(export_root):
         assert str(directory) in run.output
         assert manifest['success'] is True
         assert len(manifest['artifacts']) == 4
+        events = StateStore().load_events(directory / 'events.jsonl')
+        spans = Tracer.load_spans(directory / 'spans.jsonl')
+        assert {event.trace_id for event in events} == {directory.name}
+        assert {span.trace_id for span in spans} == {directory.name}
         for entry in manifest['artifacts']:
             assert entry['filename'].startswith(entry['task_id'] + '.')
             assert (directory / entry['filename']).read_bytes()
@@ -180,9 +186,9 @@ def test_out_uses_returned_artifacts_and_keeps_original_types(export_root, monke
         )
         for i, kind in enumerate(extensions)
     ]
-    # 部分失败也保留已有成果物。这个调度器没有 store，导出只能读 RunResult。
+    # 部分失败时，导出仍使用 RunResult 中的成果物。
     result = RunResult(goal='测试', success=False, artifacts=artifacts)
-    orch = SimpleNamespace(run=lambda goal: result)
+    orch = SimpleNamespace(run=lambda goal: result, store=StateStore())
     monkeypatch.setattr(cli, 'build_orchestrator', lambda use_llm: orch)
     run = CliRunner().invoke(cli.main, ['run', '--offline', '--out', str(export_root), result.goal])
 
@@ -190,6 +196,8 @@ def test_out_uses_returned_artifacts_and_keeps_original_types(export_root, monke
     directory, = export_root.iterdir()
     manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
     assert manifest['success'] is False
+    assert (directory / 'events.jsonl').read_bytes() == b''
+    assert (directory / 'spans.jsonl').read_bytes() == b''
     for art, entry in zip(artifacts, manifest['artifacts'], strict=True):
         filename = art.task_id + extensions[art.artifact_type]
         assert entry['filename'] == filename
@@ -206,18 +214,32 @@ def test_out_rejects_invalid_or_colliding_names_without_partial_export(export_ro
         Artifact(task_id=bad_id, artifact_type='data'),
     ])
     with pytest.raises(click.ClickException):
-        cli._export_artifacts(export_root, 'trace', result)
+        cli._export_artifacts(export_root, result, store=StateStore(), tracer=Tracer())
     assert not list(export_root.iterdir())
 
 
 def test_out_never_overwrites_existing_runs(export_root):
-    directory = cli._export_artifacts(export_root, 'trace', RunResult(goal='空任务'))
-    manifest = directory / 'manifest.json'
-    original = manifest.read_bytes()
-    assert json.loads(original)['artifacts'] == []
+    store, tracer = StateStore(), Tracer()
+    directory = cli._export_artifacts(export_root, RunResult(goal='空任务'), store=store, tracer=tracer)
+    original = {path.name: path.read_bytes() for path in directory.iterdir()}
+    assert json.loads(original['manifest.json'])['artifacts'] == []
     with pytest.raises(click.ClickException, match='拒绝覆盖'):
-        cli._export_artifacts(export_root, 'trace', RunResult(goal='新任务', success=True))
-    assert manifest.read_bytes() == original
+        result = RunResult(goal='新任务', success=True)
+        cli._export_artifacts(export_root, result, store=store, tracer=tracer)
+    assert {path.name: path.read_bytes() for path in directory.iterdir()} == original
+
+
+@pytest.mark.parametrize(('exporter', 'method'), [(StateStore, 'save_events'), (Tracer, 'save_spans')])
+def test_out_keeps_a_failed_trace_export_unpublished(export_root, monkeypatch, exporter, method):
+    def fail(*args, **kwargs):
+        raise OSError(f'{method} failed')
+
+    monkeypatch.setattr(exporter, method, fail)
+    run = CliRunner().invoke(cli.main, ['run', '--offline', '--out', str(export_root), '目标'])
+
+    assert run.exit_code == 1
+    assert f'{method} failed' in run.output
+    assert list(export_root.iterdir()) == []
 
 
 def test_out_rejects_file_before_running(export_root):
