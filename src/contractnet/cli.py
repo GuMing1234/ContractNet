@@ -31,7 +31,7 @@ from contractnet.core.types import RunResult
 from contractnet.llm.gateway import LLMGateway
 from contractnet.memory.agent_memory import AgentMemory
 from contractnet.memory.store import StateStore
-from contractnet.observability import get_tracer, reset_tracer
+from contractnet.observability import Tracer, get_tracer, reset_tracer
 from contractnet.tools.sandbox import ToolSandbox
 
 logger = logging.getLogger(__name__)
@@ -127,8 +127,9 @@ def build_orchestrator(use_llm: bool = False) -> Orchestrator:
     return orch
 
 
-def _export_artifacts(out: Path, trace_id: str, result: RunResult) -> Path:
-    '''先在同一文件系统写齐内容和清单，再一次性发布本次运行目录。'''
+def _export_artifacts(out: Path, result: RunResult, *, store: StateStore, tracer: Tracer) -> Path:
+    '''先在同一文件系统写齐成果物、清单和 trace，再一次性发布运行目录。'''
+    trace_id = tracer.trace_id
     target = out / trace_id
     try:
         out.mkdir(parents=True, exist_ok=True)
@@ -158,6 +159,8 @@ def _export_artifacts(out: Path, trace_id: str, result: RunResult) -> Path:
             with (stage / 'manifest.json').open('x', encoding='utf-8') as stream:
                 json.dump(manifest, stream, ensure_ascii=False, indent=2, allow_nan=False)
                 stream.write('\n')
+            store.save_events(stage / 'events.jsonl', trace_id=trace_id)
+            tracer.save_spans(stage / 'spans.jsonl', trace_id=trace_id)
             stage.rename(root / trace_id)
     except (OSError, ValueError) as exc:
         raise click.ClickException(f'无法导出成果物到 {target}：{exc}') from exc
@@ -175,13 +178,13 @@ def main() -> None:
 @click.option('--offline', is_flag=True, help='使用假实现，不调用 LLM')
 @click.option(
     '--out', type=click.Path(file_okay=False, writable=True, path_type=Path),
-    help='将成果物和 manifest.json 保存到指定目录的 <trace_id> 子目录',
+    help='将成果物、manifest.json、events.jsonl 和 spans.jsonl 保存到 <trace_id> 子目录',
 )
 def run(goal: str, offline: bool, out: Path | None) -> None:
     '''跑一个目标。'''
     # 同一进程可多次调用 CLI，每次都从新 trace 开始，目录名与 worker 日志一致。
     reset_tracer()
-    trace_id = get_tracer().trace_id
+    tracer = get_tracer()
     orch = build_orchestrator(use_llm=not offline)
     if offline:
         mode = '离线假实现（--offline）'
@@ -201,7 +204,7 @@ def run(goal: str, offline: bool, out: Path | None) -> None:
     for art in result.artifacts:
         click.echo(f'  quality={art.quality}  {art.content[:60]}')
     if out is not None:
-        directory = _export_artifacts(out, trace_id, result)
+        directory = _export_artifacts(out, result, store=orch.store, tracer=tracer)
         click.echo(f'成果物目录：{directory}')
 
 

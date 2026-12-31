@@ -1,21 +1,23 @@
 '''一次真实调度及其门控失败、重试、重规划、改接的离线事件回放。'''
 
+import json
 from unittest.mock import Mock
 
 import pytest
+from click.testing import CliRunner
 
+from contractnet import cli
 from contractnet.config import ScoringWeights
 from contractnet.core.agent import BaseAgent
 from contractnet.core.auctioneer import Auctioneer
 from contractnet.core.orchestrator import MAX_REPLAN_DEPTH, Orchestrator
 from contractnet.core.replay import replay_tasks
 from contractnet.core.types import Event, EventType, QualityResult, Task, TaskDAG, TaskStatus
-from contractnet.observability import get_tracer, reset_tracer
+from contractnet.memory.store import StateStore
+from contractnet.observability import Tracer, get_tracer, reset_tracer
 
 
-def test_replay_rejection_retry_replan_and_downstream_rewire():
-    reset_tracer()
-    trace_id = get_tracer().trace_id
+def test_replay_rejection_retry_replan_and_downstream_rewire(tmp_path, monkeypatch):
     original = Task(task_id='A', description='原任务', depends_on=['P'], max_retries=2)
     downstream = Task(task_id='C', description='下游', depends_on=['A', 'P'])
     upstream = Task(task_id='P', description='前置任务')
@@ -44,15 +46,30 @@ def test_replay_rejection_retry_replan_and_downstream_rewire():
         payload={'depends_on': ['unrelated']},
     ))
 
-    result = orch.run(dag.goal)
-
-    assert result.success and result.metrics['replanned'] == 1
+    monkeypatch.setattr(cli, 'build_orchestrator', lambda use_llm: orch)
+    out = tmp_path / 'out'
+    result = CliRunner().invoke(cli.main, ['run', '--offline', '--out', str(out), dag.goal])
+    assert result.exit_code == 0, result.output
+    assert 'replanned: 1' in result.output
+    directory, = out.iterdir()
+    trace_id = directory.name
+    manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
+    assert manifest['trace_id'] == trace_id and manifest['success'] is True
     assert original.status is TaskStatus.REPLANNED
     calls_before_replay = (planner.replan.call_count, gate.review.call_count, agent.execute.call_count)
     assert calls_before_replay == (1, 6, 6)
     recorded = orch.store.events()
-    events = [Event.model_validate_json(event.model_dump_json()) for event in recorded]
-    recovery = [event for event in events if event.trace_id == trace_id and event.task_id == 'A']
+    events = StateStore().load_events(directory / 'events.jsonl')
+    assert events == orch.store.events(trace_id)
+    assert len(events) + 1 == len(recorded)
+    spans = Tracer.load_spans(directory / 'spans.jsonl')
+    assert {span.trace_id for span in spans} == {trace_id}
+    goal_span, = [span for span in spans if span.name == 'goal']
+    task_spans = [span for span in spans if span.name == 'task.run']
+    assert goal_span.parent_span_id is None
+    assert len(task_spans) == 6 and {span.parent_span_id for span in task_spans} == {goal_span.span_id}
+    assert sorted(span.attributes['task_id'] for span in task_spans) == ['A', 'A', 'B1', 'B2', 'C', 'P']
+    recovery = [event for event in events if event.task_id == 'A']
     assert [event.event_type for event in recovery] == [
         EventType.TASK_CREATED, EventType.GATE_FAILED, EventType.RETRY_SCHEDULED,
         EventType.GATE_FAILED, EventType.REPLAN_TRIGGERED,
