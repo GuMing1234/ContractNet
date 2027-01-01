@@ -22,6 +22,8 @@ from contractnet.core.types import (
     RelaxHint,
 )
 
+from contractnet.observability import get_tracer
+
 if TYPE_CHECKING:
     from contractnet.core.agent import BaseAgent
 
@@ -73,6 +75,12 @@ class Auctioneer:
            投标方自报等于让运动员当裁判，而通配折扣、工具覆盖度这类修正
            只有能看到全部 Agent 的仲裁方加得上。Bid 仍保留自报值供复盘对照。
         '''
+        with get_tracer().span('auction.round', candidates=len(agents)) as span:
+            result = self._auction(contract, agents)
+            span.set('winner', result.winner.agent_id if result.winner is not None else None)
+            return result
+
+    def _auction(self, contract: Contract, agents: list[BaseAgent]) -> AuctionResult:
         capable: list[BaseAgent] = []
         rejections: list[BidRejection] = []
         for agent in agents:
@@ -211,12 +219,15 @@ class Auctioneer:
         self, bids: list[Bid], by_id: dict[str, BaseAgent], contract: Contract
     ) -> dict[str, float]:
         '''每个 Bid 的仲裁方加权分：capability 现算，不读 Bid 里的自报值。'''
-        return {
-            bid.agent_id: self._weighted_score(
-                bid, contract, self._capability(by_id[bid.agent_id], contract)
-            )
-            for bid in bids
-        }
+        scores: dict[str, float] = {}
+        for bid in bids:
+            with get_tracer().span('auction.bid', agent_id=bid.agent_id) as span:
+                score = self._weighted_score(
+                    bid, contract, self._capability(by_id[bid.agent_id], contract)
+                )
+                scores[bid.agent_id] = score
+                span.set('score', score)
+        return scores
 
     @staticmethod
     def _no_bid_reason(
