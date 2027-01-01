@@ -8,42 +8,20 @@
 
 ## 初始文件
 
-`input/sales.csv`：
+`input/sales.csv`（列为 `order_id,region,amount,status`），运行时由评测入口复制到工作区。
 
-```csv
-order_id,region,amount,status
-O1,east,100,paid
-O2,west,50,paid
-O3,east,20,cancelled
-O4,north,75.5,paid
-O5,west,30,refunded
-O6,north,24.5,paid
-O7,east,10,paid
-```
+## 交付物名称与格式
 
-## 预期交付物
+1. `artifacts/paid_rows.csv`：与输入同表头、同列的 CSV，只保留 `status == paid` 的原始行，顺序不变。
+2. `artifacts/summary.json`：JSON 对象，字段如下：
+   - `total_amount`：金额合计（数值，保留 2 位小数）
+   - `total_orders`：订单笔数（整数）
+   - `by_region`：对象，键为地区名，值为 `{"amount": 该地区金额合计, "orders": 该地区笔数}`；按地区名升序排列，只包含有 paid 订单的地区。
 
-1. `artifacts/paid_rows.csv`：筛选后的 5 行（`O1, O2, O4, O6, O7`），保留表头与原始列。
-2. `artifacts/summary.json`：
+## 计算规则
 
-```json
-{
-  "total_amount": 260.0,
-  "total_orders": 5,
-  "by_region": {
-    "east": {"amount": 110.0, "orders": 2},
-    "north": {"amount": 100.0, "orders": 2},
-    "west": {"amount": 50.0, "orders": 1}
-  }
-}
-```
+- 只统计 `status == paid` 的行，其余行忽略。
+- 金额合计与 `by_region` 必须依据中间文件 `artifacts/paid_rows.csv` 计算，与中间文件保持一致。
+- 所有金额保留 2 位小数。
 
-`by_region` 按地区名字升序排列，只包含有 paid 订单的地区。
-
-## 自动验收命令
-
-```bash
-python -X utf8 eval/benchmarks/handoff/task1_raw_to_report/verify.py --dir <交付物根目录>
-```
-
-`<交付物根目录>` 是运行后 `artifacts/` 所在的目录（ContractNet 的 `--out` 导出目录或单 Agent 的工作区）。退出码 0 为通过，非 0 为失败并打印原因。
+预期答案与判分逻辑放在验收侧（`expected/`、`verify.py`），运行时不提供给 Agent。

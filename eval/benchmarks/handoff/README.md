@@ -7,18 +7,44 @@
 | 1 | [task1_raw_to_report/PROMPT.md](task1_raw_to_report/PROMPT.md) | `task1_raw_to_report/input/sales.csv` | `artifacts/paid_rows.csv`、`artifacts/summary.json` | `task1_raw_to_report/verify.py` |
 | 2 | [task2_config_to_result/PROMPT.md](task2_config_to_result/PROMPT.md) | `task2_config_to_result/input/` | `artifacts/config.json`、`artifacts/invoice.json` | `task2_config_to_result/verify.py` |
 
-## 统一运行与验收约定
+## 标准答案留在验收侧
 
-1. 每道题自带固定输入，放在各自 `input/` 下；运行前把 `input/` 复制到被测配置的工作区根，使 `input/...` 可读。
-2. 被测配置把交付物写到工作区的 `artifacts/` 下；`--out` 的导出目录应能让 `artifacts/` 位于传入 `--dir` 的根下。
-3. 统一验收命令（退出码 0 通过，非 0 失败并打印原因）：
+- 交给 Agent 的只有 `PROMPT.md`（输入、计算规则、交付物名称与格式）和 `input/` 初始文件。
+- 完整的预期 JSON、汇总值、发票明细放在各自 `expected/`，判分逻辑放在 `verify.py`；运行时不提供给 Agent。
+- `verify.py` 从固定输入自行重算期望值，不依赖 `expected/` 文件。
+
+## 统一评测入口（输入 / 输出路径对接）
+
+`run.py` 负责把固定输入放到任务可读位置，并把实际导出的成果物整理成 `verify.py` 能直接读取的 `artifacts/` 结构：
+
+```bash
+export PYTHONPATH=src
+python -X utf8 eval/benchmarks/handoff/run.py execute --task task1_raw_to_report --out <运行目录>
+python -X utf8 eval/benchmarks/handoff/run.py export  --task task1_raw_to_report --out <运行目录>
+python -X utf8 eval/benchmarks/handoff/run.py grade   --task task1_raw_to_report --out <运行目录>
+```
+
+- `execute`：先 `prepare` 把 `input/` 复制到 `<运行目录>/workspace/input/`，再由离线确定性 runner 经 `ToolSandbox` 生成交付物到 `<运行目录>/workspace/artifacts/`（只拿 `PROMPT.md` 与输入）。
+- `export`：把执行产物整理到 `<运行目录>/artifacts/`，供 `verify.py --dir <运行目录>` 读取。真实 ContractNet 走 CLI `--out` 时，成果物按 `<task_id><ext>` 平铺在 `<out>/<trace_id>/`，用：
+
+```bash
+python -X utf8 eval/benchmarks/handoff/run.py export --task task1_raw_to_report --out <运行目录> \
+  --from-export <out>/<trace_id> --map <导出文件名>:<交付物名> ...
+```
+
+  把平铺文件映射到约定交付物名；单 Agent 工作区若已是 `artifacts/`，直接 `export` 即可。
+
+## 统一验收约定
+
+1. ContractNet 按任务隔离沙箱，入口 `prepare` 把固定输入复制到 `<运行目录>/workspace/input/`，或按任务 `materialize_inputs` 注入 `inputs/`，确保执行任务可读。
+2. 验收统一读 `<运行目录>/artifacts/` 下约定文件名，退出码 0 通过、非 0 失败并打印原因：
 
 ```bash
 python -X utf8 eval/benchmarks/handoff/<task>/verify.py --dir <交付物根目录>
 ```
 
-4. 成败只看最终交付物和验收脚本，不依赖执行路径；重试、重规划与交接记录留在 trace 里供复盘。
-5. 验收脚本从固定输入重算期望值，逐项检查交付文件齐全、内容正确，并校验题内的交接一致性（题 1：报告与中间文件一致；题 2：结果由配置文件推导一致）。
+3. 成败只看最终交付物和验收脚本，不依赖执行路径；重试、重规划与交接记录留在 trace 里供复盘。
+4. 验收脚本从固定输入重算期望值，逐项检查交付文件齐全、内容正确，并校验题内的交接一致性（题 1：报告与中间文件一致；题 2：结果由配置文件推导一致）。
 
 ## Token 与用量口径（两种配置统一）
 
