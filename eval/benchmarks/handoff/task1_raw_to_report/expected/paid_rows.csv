@@ -1,0 +1,6 @@
+order_id,region,amount,status
+O1,east,100,paid
+O2,west,50,paid
+O4,north,75.5,paid
+O6,north,24.5,paid
+O7,east,10,paid

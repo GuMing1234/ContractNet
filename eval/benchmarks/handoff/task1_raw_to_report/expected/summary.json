@@ -1,0 +1,9 @@
+{
+  "total_amount": 260.0,
+  "total_orders": 5,
+  "by_region": {
+    "east": {"amount": 110.0, "orders": 2},
+    "north": {"amount": 100.0, "orders": 2},
+    "west": {"amount": 50.0, "orders": 1}
+  }
+}
