@@ -8,7 +8,7 @@
 
 ## 初始文件
 
-`input/catalog.json`：
+`input/catalog.json`（商品 → 单价）：
 
 ```json
 {"apple": 3.5, "banana": 2.0, "coffee": 12.0}
@@ -20,8 +20,6 @@
 {"tax_rate": 0.1, "bulk_threshold": 5, "bulk_discount": 0.2}
 ```
 
-规则：`tax_rate` 为税率；单项数量达到或超过 `bulk_threshold` 时，该项小计先按 `bulk_discount` 打折，再按税率计税。金额保留 2 位小数（四舍五入）。
-
 `input/order.txt`（每行 `商品 数量`）：
 
 ```text
@@ -30,41 +28,24 @@ banana 6
 coffee 2
 ```
 
-## 预期交付物
+运行时由评测入口复制到工作区。
 
-1. `artifacts/config.json`：
+## 交付物名称与格式
 
-```json
-{
-  "unit_prices": {"apple": 3.5, "banana": 2.0, "coffee": 12.0},
-  "tax_rate": 0.1,
-  "bulk_threshold": 5,
-  "bulk_discount": 0.2
-}
-```
+1. `artifacts/config.json`：JSON 对象，字段：
+   - `unit_prices`：商品 → 单价的对象（与 `catalog.json` 一致）
+   - `tax_rate`、`bulk_threshold`、`bulk_discount`：与 `policy.json` 一致
+2. `artifacts/invoice.json`：JSON 对象，字段：
+   - `lines`：数组，每行 `{"item", "qty", "unit_price", "subtotal", "discount", "line_total"}`，顺序与 `order.txt` 一致
+   - `subtotal`：各行小计合计
+   - `discount_total`：各行折扣合计
+   - `tax`：税额
+   - `grand_total`：应付总额
 
-2. `artifacts/invoice.json`：
+## 计算规则
 
-```json
-{
-  "lines": [
-    {"item": "apple", "qty": 4, "unit_price": 3.5, "subtotal": 14.0, "discount": 0.0, "line_total": 14.0},
-    {"item": "banana", "qty": 6, "unit_price": 2.0, "subtotal": 12.0, "discount": 2.4, "line_total": 9.6},
-    {"item": "coffee", "qty": 2, "unit_price": 12.0, "subtotal": 24.0, "discount": 0.0, "line_total": 24.0}
-  ],
-  "subtotal": 50.0,
-  "discount_total": 2.4,
-  "tax": 4.76,
-  "grand_total": 52.36
-}
-```
+- `tax_rate` 为税率；单项数量达到或超过 `bulk_threshold` 时，该项小计先按 `bulk_discount` 打折（`discount = subtotal * bulk_discount`，`line_total = subtotal - discount`），否则 `discount = 0`、`line_total = subtotal`。
+- `subtotal = Σ(unit_price * qty)`，`discount_total = Σdiscount`，`tax = round((subtotal - discount_total) * tax_rate, 2)`，`grand_total = subtotal - discount_total + tax`。
+- 所有金额保留 2 位小数（四舍五入）；结果必须用 `config.json` 中的单价与规则推导。
 
-计算：`subtotal = 14 + 12 + 24 = 50`；`discount_total = 2.4`；`tax = round((50 - 2.4) * 0.1, 2) = 4.76`；`grand_total = 50 - 2.4 + 4.76 = 52.36`。
-
-## 自动验收命令
-
-```bash
-python -X utf8 eval/benchmarks/handoff/task2_config_to_result/verify.py --dir <交付物根目录>
-```
-
-`<交付物根目录>` 是运行后 `artifacts/` 所在的目录。退出码 0 为通过，非 0 为失败并打印原因。
+预期答案与判分逻辑放在验收侧（`expected/`、`verify.py`），运行时不提供给 Agent。
