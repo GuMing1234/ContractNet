@@ -32,6 +32,7 @@ import re
 from typing import TYPE_CHECKING
 
 from contractnet.core.types import PlanContext, Task, TaskDAG
+from contractnet.observability import get_tracer
 
 if TYPE_CHECKING:
     from contractnet.llm.gateway import LLMGateway
@@ -103,28 +104,29 @@ class Planner:
 
         context 的用途（W3 起生效）：已有文件、可用 Agent 的 task_type、近期目标。
         '''
-        if self.llm is None:
-            self.last_strategy = 'template'
-            logger.info('未配置 LLM，使用模板分解')
-            return self._build_dag(goal, self._template_specs(goal))
+        with get_tracer().span('planner.plan', goal_len=len(goal)):
+            if self.llm is None:
+                self.last_strategy = 'template'
+                logger.info('未配置 LLM，使用模板分解')
+                return self._build_dag(goal, self._template_specs(goal))
 
-        try:
-            raw = self.llm.complete(self._build_prompt(goal))     # ①②
-            specs = self._parse(raw)                              # ③
-            specs = self._clean_specs(specs)                      # ④-①
-            specs = self._adjust_count(specs, goal)               # ④-②
-            cycle = self._find_cycle(specs)                       # ④-③
-            if cycle is not None:
-                raise ValueError(f'LLM 分解出现环：{" → ".join(map(str, cycle))}')
-            specs = self._normalise_types(specs)                  # ④-④
-            dag = self._build_dag(goal, specs)                    # ⑤
-            self.last_strategy = 'llm'
-            logger.info('LLM 分解成功，共 %d 个子任务', len(specs))
-            return dag
-        except Exception as exc:                                  # ⑥
-            self.last_strategy = 'fallback'
-            logger.warning('LLM 分解失败，回落到模板：%s', exc)
-            return self._build_dag(goal, self._template_specs(goal))
+            try:
+                raw = self.llm.complete(self._build_prompt(goal))     # ①②
+                specs = self._parse(raw)                              # ③
+                specs = self._clean_specs(specs)                      # ④-①
+                specs = self._adjust_count(specs, goal)               # ④-②
+                cycle = self._find_cycle(specs)                       # ④-③
+                if cycle is not None:
+                    raise ValueError(f'LLM 分解出现环：{" → ".join(map(str, cycle))}')
+                specs = self._normalise_types(specs)                  # ④-④
+                dag = self._build_dag(goal, specs)                    # ⑤
+                self.last_strategy = 'llm'
+                logger.info('LLM 分解成功，共 %d 个子任务', len(specs))
+                return dag
+            except Exception as exc:                                  # ⑥
+                self.last_strategy = 'fallback'
+                logger.warning('LLM 分解失败，回落到模板：%s', exc)
+                return self._build_dag(goal, self._template_specs(goal))
 
     def replan(self, failed_task: Task, reason: str) -> tuple[TaskDAG, list[str]]:
         '''返回替代任务 DAG 和全部叶子 ID（§5.1、ADR-06）。
@@ -134,35 +136,38 @@ class Planner:
         Orchestrator 负责判断是否重规划、改接下游并更新原任务状态。
         无法生成可改接的图时抛出 ReplanError。
         '''
-        specs: list[dict] | None = None
+        with get_tracer().span(
+            'planner.replan', task_id=failed_task.task_id, reason_len=len(reason),
+        ):
+            specs: list[dict] | None = None
 
-        if self.llm is not None:
-            try:
-                raw = self.llm.complete(self._build_replan_prompt(failed_task, reason))
-                specs = self._parse_replan_output(raw)
-                source = 'llm'
-                logger.info('LLM 重规划成功，%d 个替代任务', len(specs))
-            except Exception as exc:
-                logger.warning('LLM 重规划失败，回落规则兜底：%s', exc)
-                specs = None
+            if self.llm is not None:
+                try:
+                    raw = self.llm.complete(self._build_replan_prompt(failed_task, reason))
+                    specs = self._parse_replan_output(raw)
+                    source = 'llm'
+                    logger.info('LLM 重规划成功，%d 个替代任务', len(specs))
+                except Exception as exc:
+                    logger.warning('LLM 重规划失败，回落规则兜底：%s', exc)
+                    specs = None
 
-        if specs is None:
-            # failed_task.task_type 是裸 str，可能是别名甚至脏值，兜底也要过归一化
-            specs = self._normalise_types(self._replan_specs(failed_task, reason))
-            source = 'fallback' if self.llm is not None else 'template'
+            if specs is None:
+                # failed_task.task_type 是裸 str，可能是别名甚至脏值，兜底也要过归一化
+                specs = self._normalise_types(self._replan_specs(failed_task, reason))
+                source = 'fallback' if self.llm is not None else 'template'
 
-        if not specs:
-            raise ReplanError(f'重规划没有得到任何子任务（失败原因：{reason}）')
+            if not specs:
+                raise ReplanError(f'重规划没有得到任何子任务（失败原因：{reason}）')
 
-        dag = self._assemble_replan(failed_task, specs)
+            dag = self._assemble_replan(failed_task, specs)
 
-        leaves = self._leaf_ids(dag)
-        if not leaves:
-            raise ReplanError(f'重规划后的 DAG 没有叶子可改接（任务 {failed_task.task_id}）')
+            leaves = self._leaf_ids(dag)
+            if not leaves:
+                raise ReplanError(f'重规划后的 DAG 没有叶子可改接（任务 {failed_task.task_id}）')
 
-        self.last_replan_strategy = 'retry' if len(specs) == 1 else 'split'
-        self.last_strategy = source
-        return dag, leaves
+            self.last_replan_strategy = 'retry' if len(specs) == 1 else 'split'
+            self.last_strategy = source
+            return dag, leaves
 
     @staticmethod
     def _parse_json_object(raw: str) -> dict:
