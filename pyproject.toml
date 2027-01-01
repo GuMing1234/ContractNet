@@ -19,6 +19,9 @@ dev = [
     "pytest-asyncio>=0.23",
     "ruff>=0.4",
 ]
+dashboard = [
+    "streamlit>=1.30",
+]
 
 [project.scripts]
 contractnet = "contractnet.cli:main"
