@@ -1,0 +1,7 @@
+[
+  {"flag":"search","rev":3,"enabled":true},
+  {"flag":"export","rev":1,"enabled":true},
+  {"flag":"search","rev":1,"enabled":false},
+  {"flag":"sync","rev":2,"enabled":true},
+  {"flag":"export","rev":4,"enabled":false}
+]
