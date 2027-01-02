@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 TASK_DIR = Path(__file__).resolve().parent
 INPUT = TASK_DIR / "input"
 TOL = 0.01
+RATE_TOL = 1e-9
 
 
 def load_json(path: Path):
@@ -35,6 +37,13 @@ def order_lines() -> list[tuple[str, int]]:
             item, qty = line.split()
             result.append((item, int(qty)))
     return result
+
+
+def finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def compute_invoice(config: dict) -> dict:
@@ -73,34 +82,41 @@ def compute_invoice(config: dict) -> dict:
     }
 
 
-def num_close(a, b) -> bool:
-    try:
-        return abs(float(a) - float(b)) <= TOL
-    except (TypeError, ValueError):
+def num_close(a, b, tol: float = TOL) -> bool:
+    number = finite_number(a)
+    if number is None:
         return False
+    return abs(number - float(b)) <= tol
 
 
 def config_errors(actual, expected: dict) -> list[str]:
     errors: list[str] = []
     if not isinstance(actual, dict):
         return ["config.json 顶层必须是 JSON 对象"]
-    for key in ("unit_prices", "tax_rate", "bulk_threshold", "bulk_discount"):
-        if key not in actual:
+    required = ("unit_prices", "tax_rate", "bulk_threshold", "bulk_discount")
+    for key in required:
+        if key not in actual or actual[key] is None:
             errors.append(f"config.json 缺少字段 {key}")
     if errors:
         return errors
+
     got_prices, want_prices = actual["unit_prices"], expected["unit_prices"]
     if not isinstance(got_prices, dict) or set(got_prices) != set(want_prices):
         errors.append("config.json unit_prices 商品集合不正确")
     else:
         for item, want in want_prices.items():
-            if not num_close(got_prices[item], want):
-                errors.append(f"config.json unit_prices.{item} 不正确")
+            if not num_close(got_prices[item], want, RATE_TOL):
+                errors.append(f"config.json unit_prices.{item} 不是有限数值或不正确")
     for key in ("tax_rate", "bulk_discount"):
-        if not num_close(actual[key], expected[key]):
-            errors.append(f"config.json {key} 不正确")
-    if actual["bulk_threshold"] != expected["bulk_threshold"]:
-        errors.append("config.json bulk_threshold 不正确")
+        if not num_close(actual[key], expected[key], RATE_TOL):
+            errors.append(f"config.json {key} 不是有限数值或与输入不一致")
+    threshold = actual["bulk_threshold"]
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, int)
+        or threshold != expected["bulk_threshold"]
+    ):
+        errors.append("config.json bulk_threshold 不是正确的整数")
     return errors
 
 
@@ -125,11 +141,11 @@ def invoice_errors(actual, expected: dict) -> list[str]:
                 if got.get(field) != want[field]:
                     errors.append(f"invoice.json lines[{idx}].{field} 不正确")
             for field in ("unit_price", "subtotal", "discount", "line_total"):
-                if not num_close(got.get(field), want[field]):
-                    errors.append(f"invoice.json lines[{idx}].{field} 不正确")
+                if not num_close(got.get(field), want[field], TOL):
+                    errors.append(f"invoice.json lines[{idx}].{field} 不是有限数值或不正确")
     for key in ("subtotal", "discount_total", "tax", "grand_total"):
-        if not num_close(actual[key], expected[key]):
-            errors.append(f"invoice.json {key} 不正确")
+        if not num_close(actual[key], expected[key], TOL):
+            errors.append(f"invoice.json {key} 不是有限数值或不正确")
     return errors
 
 
@@ -161,7 +177,12 @@ def main() -> int:
         print(f"FAIL: 无法解析 JSON: {exc}")
         return 1
 
-    errors.extend(config_errors(config, expected_config()))
+    cfg_errors = config_errors(config, expected_config())
+    if cfg_errors:
+        for err in cfg_errors:
+            print(f"FAIL: {err}")
+        return 1
+
     errors.extend(invoice_errors(invoice, compute_invoice(config)))
 
     if errors:

@@ -52,3 +52,65 @@ def test_task2_missing_or_wrong_deliverable_fails(tmp_path):
     wrong = run_verify(tmp_path)
     assert wrong.returncode != 0
     assert "FAIL" in wrong.stdout
+
+
+def test_task2_rejects_wrong_tax_rate_even_when_invoice_recomputed(tmp_path):
+    copy_expected(tmp_path)
+    cfg_path = tmp_path / "artifacts" / "config.json"
+    invoice_path = tmp_path / "artifacts" / "invoice.json"
+    config = __import__("json").loads(cfg_path.read_text(encoding="utf-8"))
+    config["tax_rate"] = 0.095
+
+    subtotal, discount = 50.0, 2.4
+    tax = round((subtotal - discount) * config["tax_rate"], 2)
+    invoice = __import__("json").loads(invoice_path.read_text(encoding="utf-8"))
+    invoice["tax"] = tax
+    invoice["grand_total"] = round(subtotal - discount + tax, 2)
+    cfg_path.write_text(__import__("json").dumps(config), encoding="utf-8")
+    invoice_path.write_text(__import__("json").dumps(invoice), encoding="utf-8")
+
+    r = run_verify(tmp_path)
+    assert r.returncode != 0
+    assert "tax_rate" in r.stdout and "FAIL" in r.stdout
+    assert "Traceback" not in r.stderr
+
+
+def test_task2_rejects_wrong_discount_rate(tmp_path):
+    copy_expected(tmp_path)
+    cfg_path = tmp_path / "artifacts" / "config.json"
+    config = __import__("json").loads(cfg_path.read_text(encoding="utf-8"))
+    config["bulk_discount"] = 0.19
+    cfg_path.write_text(__import__("json").dumps(config), encoding="utf-8")
+
+    r = run_verify(tmp_path)
+    assert r.returncode != 0
+    assert "bulk_discount" in r.stdout
+
+
+def test_task2_missing_config_field_fails_without_computing_invoice(tmp_path):
+    copy_expected(tmp_path)
+    cfg_path = tmp_path / "artifacts" / "config.json"
+    config = __import__("json").loads(cfg_path.read_text(encoding="utf-8"))
+    del config["tax_rate"]
+    cfg_path.write_text(__import__("json").dumps(config), encoding="utf-8")
+
+    r = run_verify(tmp_path)
+    assert r.returncode != 0
+    assert "缺少字段 tax_rate" in r.stdout
+    assert "Traceback" not in r.stderr
+
+
+def test_task2_rejects_non_finite_rates(tmp_path):
+    copy_expected(tmp_path)
+    cfg_path = tmp_path / "artifacts" / "config.json"
+    for bad in ('"NaN"', '"Infinity"', "null", "true"):
+        config = __import__("json").loads(
+            (BENCHMARK / "expected" / "config.json").read_text(encoding="utf-8")
+        )
+        cfg_path.write_text(
+            __import__("json").dumps(config).replace('"tax_rate": 0.1', f'"tax_rate": {bad}'),
+            encoding="utf-8",
+        )
+        r = run_verify(tmp_path)
+        assert r.returncode != 0, f"{bad} 应被拒: {r.stdout}"
+        assert ("有限数值" in r.stdout) or ("缺少字段" in r.stdout)
