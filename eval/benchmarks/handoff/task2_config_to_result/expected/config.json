@@ -1,0 +1,6 @@
+{
+  "unit_prices": {"apple": 3.5, "banana": 2.0, "coffee": 12.0},
+  "tax_rate": 0.1,
+  "bulk_threshold": 5,
+  "bulk_discount": 0.2
+}

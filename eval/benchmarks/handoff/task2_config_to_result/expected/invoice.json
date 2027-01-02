@@ -1,0 +1,11 @@
+{
+  "lines": [
+    {"item": "apple", "qty": 4, "unit_price": 3.5, "subtotal": 14.0, "discount": 0.0, "line_total": 14.0},
+    {"item": "banana", "qty": 6, "unit_price": 2.0, "subtotal": 12.0, "discount": 2.4, "line_total": 9.6},
+    {"item": "coffee", "qty": 2, "unit_price": 12.0, "subtotal": 24.0, "discount": 0.0, "line_total": 24.0}
+  ],
+  "subtotal": 50.0,
+  "discount_total": 2.4,
+  "tax": 4.76,
+  "grand_total": 52.36
+}
