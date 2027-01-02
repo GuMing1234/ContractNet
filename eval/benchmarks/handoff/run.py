@@ -162,18 +162,41 @@ def execute(task: str, out: Path):
     print(f"EXECUTE: 通过 ToolSandbox 生成 {len(TASKS[task])} 份产物于 {workspace / 'artifacts'}")
 
 
-def export(task: str, out: Path, from_export: Path | None, maps: list[str]):
+def export(task: str, out: Path, from_export: Path | None, maps: list[str]) -> int:
     target = out / "artifacts"
-    target.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
     source = from_export if from_export is not None else out / "workspace" / "artifacts"
+
+    required = TASKS[task]
+    pairs: list[tuple[Path, str]] = []
     if maps:
+        mapped = {}
         for item in maps:
             src_name, dst_name = item.split(":", 1)
-            shutil.copyfile(source / src_name, target / dst_name)
+            mapped[dst_name] = source / src_name
+        missing = [name for name in required if name not in mapped]
+        if missing:
+            for name in missing:
+                print(f"FAIL: 本轮缺少必需交付物映射 {name}")
+            return 1
+        pairs = [(mapped[name], name) for name in required]
     else:
-        for name in TASKS[task]:
-            shutil.copyfile(source / name, target / name)
-    print(f"EXPORT: 已整理 {sorted(p.name for p in target.iterdir())} -> {target}")
+        missing = [name for name in required if not (source / name).is_file()]
+        if missing:
+            for name in missing:
+                print(f"FAIL: 本轮缺少必需交付物 {source / name}")
+            return 1
+        pairs = [(source / name, name) for name in required]
+
+    for src, dst_name in pairs:
+        if not src.is_file():
+            print(f"FAIL: 本轮导出文件不存在 {src}")
+            return 1
+        shutil.copyfile(src, target / dst_name)
+    print(f"EXPORT: 本轮独立产物 {sorted(p.name for p in target.iterdir())} -> {target}")
+    return 0
 
 
 def grade(task: str, out: Path) -> int:
@@ -208,8 +231,7 @@ def main() -> int:
         execute(args.task, args.out)
         return 0
     if args.step == "export":
-        export(args.task, args.out, args.from_export, args.map)
-        return 0
+        return export(args.task, args.out, args.from_export, args.map)
     return grade(args.task, args.out)
 
 

@@ -67,3 +67,31 @@ def test_entry_flat_cli_export_mapping_passes(tmp_path):
     )
     assert export.returncode == 0, export.stdout + export.stderr
     assert "PASS" in run_entry("grade", task, tmp_path).stdout
+
+
+def test_entry_reused_output_round_is_isolated_and_missing_file_fails(tmp_path):
+    task = "task1_raw_to_report"
+    for step in ("execute", "export"):
+        assert run_entry(step, task, tmp_path).returncode == 0
+    assert "PASS" in run_entry("grade", task, tmp_path).stdout
+
+    round2 = tmp_path / "round2"
+    round2.mkdir()
+    (round2 / "paid_rows.csv").write_text(
+        (tmp_path / "workspace" / "artifacts" / "paid_rows.csv").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    missing = run_entry("export", task, tmp_path, "--from-export", str(round2))
+    assert missing.returncode != 0
+    assert "缺少必需交付物" in missing.stdout and "summary.json" in missing.stdout
+    assert "PASS" not in run_entry("grade", task, tmp_path).stdout
+
+    shutil.copy(tmp_path / "workspace" / "artifacts" / "summary.json", round2 / "summary.json")
+    (round2 / "paid_rows.csv").write_text(" tampered", encoding="utf-8")
+    again = run_entry("export", task, tmp_path, "--from-export", str(round2))
+    assert again.returncode == 0
+    assert sorted(p.name for p in (tmp_path / "artifacts").iterdir()) == [
+        "paid_rows.csv",
+        "summary.json",
+    ]
+    assert "PASS" not in run_entry("grade", task, tmp_path).stdout
