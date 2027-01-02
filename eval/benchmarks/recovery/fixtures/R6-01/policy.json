@@ -1,0 +1,1 @@
+{"service":"mailer","queue":"outbound","max_attempts":"3","timeout_ms":2}
